@@ -4,8 +4,8 @@ Contributors: qriouslad
 Donate link: https://bowo.io/dotorg-sponsor-dlm  
 Tags: debug, errors, developer  
 Requires at least: 4.6  
-Tested up to: 7.1.3  
-Stable tag: 2.5.3  
+Tested up to: 7.2  
+Stable tag: 2.5.4  
 Requires PHP: 5.6  
 License: GPLv2 or later  
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
@@ -79,6 +79,10 @@ Maybe. It's been tested with Kinsta and GridPane (with Secure Debug turned off).
 Debug Log Manager is built using the excellent [WPConfigTransformer class](https://plugins.svn.wordpress.org/debug-log-config-tool/tags/1.1/src/Classes/vendor/WPConfigTransformer.php) from [WP Debug Log – Config Tool](https://wordpress.org/plugins/debug-log-config-tool/), [DataTables.js](https://datatables.net/), [jSticky](https://github.com/AndrewHenderson/jSticky) and [jQuery Toast](https://github.com/kamranahmedse/jquery-toast-plugin).
 
 ## Changelog
+
+### 2.5.4 (2026.12.15)
+
+* Security: Fixed Stored Cross-Site Scripting (CVE-2026-135674) in JavaScript error log entries. A tag written with whitespace after `<` could pass the write-time filters and be rebuilt into HTML on the dashboard widget and the log page. Log entries are now always shown as escaped text, and such tags are also stripped before they are written. Props to Mohamed Amgad Khater (mamgad) for responsible disclosing it via Wordfence.
 
 ### 2.5.3 (2026.10.19)
 
