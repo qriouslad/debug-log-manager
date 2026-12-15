@@ -158,6 +158,10 @@ class Log_Trimmer {
 	/**
 	 * Trims the log file by keeping only the newest entries up to max_bytes.
 	 *
+	 * The kept part is streamed into a temp file, so memory use stays small
+	 * however large the cap is. Reading it into one string needed several times
+	 * the cap, which is 75% of memory_limit, and ended in a fatal error.
+	 *
 	 * @since 2.5.0
 	 *
 	 * @param string $path      Full path to the log file.
@@ -170,32 +174,53 @@ class Log_Trimmer {
 			return false;
 		}
 
+		$max_bytes = (int) $max_bytes;
 		$file_size = (int) filesize( $path );
 
-		if ( $file_size <= $max_bytes ) {
+		if ( $max_bytes <= 0 || $file_size <= $max_bytes ) {
 			return false;
 		}
 
-		$chunk = $this->get_tail_chunk( $path, $max_bytes );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- streamed copy.
+		$source = fopen( $path, 'rb' );
 
-		if ( false === $chunk || '' === $chunk ) {
+		if ( false === $source ) {
 			return false;
 		}
 
-		$notice = $this->get_trim_notice_line();
-		$content = $notice . $chunk;
-		unset( $chunk );
+		$start = $this->find_entry_boundary_in_file( $source, $file_size - $max_bytes, $file_size );
 
 		// The temp file holds the whole log. Give it an unguessable, hidden name
 		// so it cannot be fetched over HTTP while the trim is running.
 		$temp_path = dirname( $path ) . '/.dlm-trim-' . Debug_Log::generate_random_token() . '.tmp';
 
-		if ( false === file_put_contents( $temp_path, $content, LOCK_EX ) ) {
-			wp_delete_file( $temp_path );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- streamed copy.
+		$target = fopen( $temp_path, 'xb' );
+
+		if ( false === $target ) {
+			fclose( $source ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			return false;
 		}
 
-		unset( $content );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
+		$ok = false !== fwrite( $target, $this->get_trim_notice_line() );
+
+		if ( $ok ) {
+			$ok = 0 === fseek( $source, $start, SEEK_SET );
+		}
+
+		if ( $ok ) {
+			$copied = stream_copy_to_stream( $source, $target );
+			$ok     = false !== $copied && $copied > 0;
+		}
+
+		$ok = fclose( $target ) && $ok; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		fclose( $source ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+
+		if ( ! $ok ) {
+			wp_delete_file( $temp_path );
+			return false;
+		}
 
 		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- permissions are best effort.
 		@chmod( $temp_path, 0640 );
@@ -207,6 +232,47 @@ class Log_Trimmer {
 		}
 
 		return true;
+	}
+
+	/**
+	 * Finds the first entry boundary at or after an offset, reading the file in
+	 * small windows.
+	 *
+	 * @since 2.6.0
+	 *
+	 * @param resource $handle    Open handle of the log file.
+	 * @param int      $offset    Offset to start looking from.
+	 * @param int      $file_size Size of the file.
+	 * @return int Offset where the kept content starts; $offset if no boundary is found.
+	 */
+	private function find_entry_boundary_in_file( $handle, $offset, $file_size ) {
+
+		$window  = 1048576; // 1 MB.
+		$overlap = 64;      // Longer than a newline plus a timestamp prefix.
+		$pos     = $offset;
+
+		while ( $pos < $file_size && 0 === fseek( $handle, $pos, SEEK_SET ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread
+			$buffer = fread( $handle, $window + $overlap );
+
+			if ( false === $buffer || '' === $buffer ) {
+				break;
+			}
+
+			$boundary = $this->find_entry_boundary_offset( $buffer );
+
+			if ( $boundary > 0 ) {
+				return $pos + $boundary;
+			}
+
+			if ( strlen( $buffer ) <= $overlap ) {
+				break;
+			}
+
+			$pos += $window;
+		}
+
+		return $offset;
 	}
 
 	/**

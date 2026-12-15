@@ -1,0 +1,2 @@
+[14-Dec-2026 09:02:00 UTC] PHP Warning:  foreach() argument must be of type array|object, null given in {ABSPATH}wp-content/themes/bricks/functions.php on line 10
+[14-Dec-2026 09:02:01 UTC] PHP Notice:  Undefined index: color in {ABSPATH}wp-content/themes/bricks/includes/setup.php on line 20

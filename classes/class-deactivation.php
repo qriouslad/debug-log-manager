@@ -60,6 +60,10 @@ class Deactivation {
 
 		wp_clear_scheduled_hook( 'dlm_trim_debug_log' );
 
+		// Do not leave lines caught at the pre-2.6.0 log path behind.
+		( new Debug_Log() )->merge_stray_log( true );
+		wp_clear_scheduled_hook( Debug_Log::STRAY_LOG_HOOK );
+
 		if ( $switched ) {
 			restore_current_blog();
 		}

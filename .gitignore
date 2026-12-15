@@ -1,3 +1,4 @@
 sftp-config.json
 notes.txt
 *.DS_Store
+tests/regression/results/

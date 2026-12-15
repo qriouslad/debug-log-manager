@@ -1,0 +1,12 @@
+[14-Dec-2026 09:04:00 UTC] {"order":123,"items":[{"sku":"A-1","qty":2}],"note":"<b>bold</b> & \"quoted\""}
+[14-Dec-2026 09:04:01 UTC] Array
+(
+    [0] => first
+    [key] => Array
+        (
+            [nested] => value
+        )
+
+)
+[14-Dec-2026 09:04:02 UTC] Custom plugin message: cache warmed in 1.2s
+[14-Dec-2026 09:04:03 UTC] [WARNING] something UTC] more text after the bracket

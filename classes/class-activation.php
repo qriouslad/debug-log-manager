@@ -29,8 +29,9 @@ class Activation {
 			$switched = true;
 		}
 
-		// Create option to store logger status. Logging always starts disabled:
-		// deactivation removes the debug constants from wp-config.php.
+		// Create option to store logger status. Logging starts disabled:
+		// deactivation removes the debug constants from wp-config.php. If an
+		// older version left them in place, run_upgrade() reports it as enabled.
 
         $option_value = array(
             'status'    => 'disabled',

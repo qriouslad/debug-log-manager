@@ -100,6 +100,20 @@ class Debug_Log {
 	 */
 	const UPGRADE_LOCK_OPTION = 'dlm_upgrade_lock';
 
+	/**
+	 * Option holding the pre-2.6.0 log path while late writes to it are caught.
+	 *
+	 * @since 2.6.0
+	 */
+	const STRAY_LOG_OPTION = 'dlm_stray_log_path';
+
+	/**
+	 * Cron hook that moves late writes from the old log path into the live log.
+	 *
+	 * @since 2.6.0
+	 */
+	const STRAY_LOG_HOOK = 'dlm_merge_stray_log';
+
 	// The wp_config object
 	private $wp_config;
 
@@ -510,7 +524,9 @@ class Debug_Log {
 		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- permissions are best effort.
 		@chmod( $new_path, 0640 );
 
-		if ( self::is_logging_enabled() ) {
+		// Follow the file whenever WP_DEBUG_LOG points at it, even if DLM reports
+		// logging as disabled: 2.5.4 left the constants in place on deactivation.
+		if ( self::is_logging_enabled() || wp_normalize_path( $old_path ) === $this->get_configured_log_path() ) {
 			try {
 				$this->set_wp_debug_log_constant( $new_path );
 			} catch ( \Exception $e ) {
@@ -522,21 +538,146 @@ class Debug_Log {
 
 		update_option( 'debug_log_manager_file_path', $new_path, false );
 
-		// Requests that started before wp-config.php changed may have recreated
-		// the old file. Move those entries over and remove it.
+		// Requests that started before wp-config.php changed still write to the
+		// old path for a moment. PHP would recreate the file there with default
+		// permissions, readable over HTTP at the old, guessable URL. Keep a file
+		// the web server cannot read at that path to catch those lines, and move
+		// them into the new log a few minutes later.
+		$this->register_stray_log( $old_path, true );
+
+		return $new_path;
+
+	}
+
+	/**
+	 * Protect a log file that PHP may still write to and queue it to be merged
+	 * into the live log.
+	 *
+	 * @since 2.6.0
+	 * @param string $path   Log file inside the log directory.
+	 * @param bool   $create Create the file if it does not exist, so PHP does
+	 *                       not recreate it with default permissions.
+	 */
+	private function register_stray_log( $path, $create = false ) {
+
 		clearstatcache();
 
-		if ( is_file( $old_path ) && ! is_link( $old_path ) ) {
-			$stray = file_get_contents( $old_path );
+		if ( is_link( $path ) || ! self::is_valid_log_file_path( $path ) ) {
+			return;
+		}
 
-			if ( is_string( $stray ) && '' !== $stray ) {
-				file_put_contents( $new_path, $stray, FILE_APPEND | LOCK_EX );
+		if ( ! is_file( $path ) ) {
+			if ( ! $create ) {
+				return;
+			}
+
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_touch
+			touch( $path );
+		}
+
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- permissions are best effort.
+		@chmod( $path, 0640 );
+
+		$paths = self::get_stray_log_paths();
+
+		if ( ! in_array( $path, $paths, true ) ) {
+			$paths[] = $path;
+		}
+
+		update_option( self::STRAY_LOG_OPTION, $paths, false );
+
+		if ( ! wp_next_scheduled( self::STRAY_LOG_HOOK ) ) {
+			wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::STRAY_LOG_HOOK );
+		}
+
+	}
+
+	/**
+	 * Log files queued for merging. Accepts the single path stored by
+	 * earlier 2.6.0 builds.
+	 *
+	 * @since 2.6.0
+	 * @return string[]
+	 */
+	private static function get_stray_log_paths() {
+
+		$value = get_option( self::STRAY_LOG_OPTION, array() );
+
+		if ( is_string( $value ) && '' !== $value ) {
+			$value = array( $value );
+		}
+
+		return is_array( $value ) ? array_values( array_filter( $value, 'is_string' ) ) : array();
+
+	}
+
+	/**
+	 * Move lines written to old log paths (the pre-2.6.0 name, or a file an
+	 * older version left WP_DEBUG_LOG pointing at) into the live log, then
+	 * delete the old files.
+	 *
+	 * @hooked dlm_merge_stray_log
+	 * @since 2.6.0
+	 * @param bool $force Merge even if an old file was written to just now.
+	 */
+	public function merge_stray_log( $force = false ) {
+
+		$paths = self::get_stray_log_paths();
+
+		if ( empty( $paths ) ) {
+			delete_option( self::STRAY_LOG_OPTION );
+			return;
+		}
+
+		clearstatcache();
+
+		$live_path = self::get_log_file_path();
+		$pending   = array();
+
+		foreach ( $paths as $old_path ) {
+
+			if ( ! self::is_valid_log_file_path( $old_path ) || is_link( $old_path ) || ! is_file( $old_path ) || $old_path === $live_path ) {
+				continue;
+			}
+
+			// Still being written to: wp-config.php may not be read again yet
+			// (e.g. a stale opcode cache). Check again later.
+			if ( ! $force && ( time() - filemtime( $old_path ) ) < MINUTE_IN_SECONDS ) {
+				$pending[] = $old_path;
+				continue;
+			}
+
+			if ( $live_path && filesize( $old_path ) > 0 ) {
+				// phpcs:disable WordPress.WP.AlternativeFunctions -- streamed append.
+				$source = fopen( $old_path, 'rb' );
+				$target = fopen( $live_path, 'ab' );
+
+				if ( $source && $target && flock( $target, LOCK_EX ) ) {
+					stream_copy_to_stream( $source, $target );
+					flock( $target, LOCK_UN );
+				}
+
+				if ( $source ) {
+					fclose( $source );
+				}
+
+				if ( $target ) {
+					fclose( $target );
+				}
+				// phpcs:enable
 			}
 
 			wp_delete_file( $old_path );
+
 		}
 
-		return $new_path;
+		if ( empty( $pending ) ) {
+			delete_option( self::STRAY_LOG_OPTION );
+			return;
+		}
+
+		update_option( self::STRAY_LOG_OPTION, $pending, false );
+		wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::STRAY_LOG_HOOK );
 
 	}
 
@@ -585,6 +726,111 @@ class Debug_Log {
 		if ( false !== $path && self::is_legacy_log_file_name( $path ) ) {
 			$this->migrate_log_file_name( $path );
 		}
+
+		$this->adopt_orphaned_log_path();
+		$this->reconcile_logging_status();
+
+	}
+
+	/**
+	 * Point WP_DEBUG_LOG back at the live log when it names another log file in
+	 * the log directory. Up to 2.5.4, deactivation kept WP_DEBUG_LOG but deleted
+	 * the stored path, and reactivation created a new log file, so PHP could be
+	 * left writing to a file DLM no longer tracks or protects.
+	 *
+	 * Only a file with a pre-2.6 name is adopted. Since 2.6.0, deactivation
+	 * removes the constants and keeps the stored path, so a current-format name
+	 * in wp-config.php that the options do not match means the options are not
+	 * this site's real ones (a database-only restore, or Plugin Check's runtime
+	 * tables): rewriting the shared wp-config.php then would move the real log.
+	 *
+	 * @since 2.6.0
+	 */
+	private function adopt_orphaned_log_path() {
+
+		$configured = $this->get_configured_log_path();
+		$live_path  = self::get_log_file_path();
+
+		if ( false === $configured || false === $live_path || wp_normalize_path( $live_path ) === $configured || ! self::is_valid_log_file_path( $configured ) || ! self::is_legacy_log_file_name( $configured ) ) {
+			return;
+		}
+
+		try {
+			$this->set_wp_debug_log_constant( $live_path );
+		} catch ( \Exception $e ) {
+			return;
+		}
+
+		$this->register_stray_log( $configured );
+
+	}
+
+	/**
+	 * Report logging as enabled when wp-config.php shows it is. Up to 2.5.4,
+	 * deactivation left the debug constants in place and reactivation then
+	 * reported logging as disabled while PHP kept writing to the DLM log. With
+	 * the real status shown, the switch can turn logging off cleanly.
+	 *
+	 * @since 2.6.0
+	 */
+	private function reconcile_logging_status() {
+
+		if ( self::is_logging_enabled() ) {
+			return;
+		}
+
+		$live_path = get_option( 'debug_log_manager_file_path' );
+
+		if ( ! is_string( $live_path ) || '' === $live_path || wp_normalize_path( $live_path ) !== $this->get_configured_log_path() ) {
+			return;
+		}
+
+		try {
+			$wp_debug = strtolower( trim( (string) $this->wp_config->get_value( 'constant', 'WP_DEBUG' ) ) );
+		} catch ( \Exception $e ) {
+			return;
+		}
+
+		if ( ! in_array( $wp_debug, array( 'true', '1' ), true ) ) {
+			return;
+		}
+
+		update_option(
+			'debug_log_manager',
+			array(
+				'status' => 'enabled',
+				'on'     => gmdate( 'Y-m-d H:i:s' ),
+			),
+			false
+		);
+
+	}
+
+	/**
+	 * The path WP_DEBUG_LOG is set to in wp-config.php.
+	 *
+	 * @since 2.6.0
+	 * @return string|false Normalized path, or false if it is not a quoted path.
+	 */
+	private function get_configured_log_path() {
+
+		try {
+			if ( ! $this->wp_config->exists( 'constant', 'WP_DEBUG_LOG' ) ) {
+				return false;
+			}
+
+			$raw_value = trim( (string) $this->wp_config->get_value( 'constant', 'WP_DEBUG_LOG' ) );
+		} catch ( \Exception $e ) {
+			return false;
+		}
+
+		if ( '' === $raw_value || ! in_array( $raw_value[0], array( "'", '"' ), true ) ) {
+			return false;
+		}
+
+		$value = trim( $raw_value, "'\"" );
+
+		return ( '' === $value ) ? false : wp_normalize_path( $value );
 
 	}
 
@@ -1201,32 +1447,61 @@ class Debug_Log {
 			return array( 'js', __( 'JavaScript', 'debug-log-manager' ), substr( $message, strlen( self::LEGACY_JS_LOG_PREFIX ) ) );
 		}
 
-		if ( false !== strpos( $message, 'PHP Fatal' ) || false !== strpos( $message, 'FATAL' ) || false !== strpos( $message, 'E_ERROR' ) ) {
-			return array( 'fatal', __( 'PHP Fatal', 'debug-log-manager' ), str_replace( array( 'PHP Fatal error: ', 'PHP Fatal: ', 'FATAL ', 'E_ERROR: ' ), '', $message ) );
+		// A message that starts with a known prefix gets that type, whatever text
+		// follows (a database error quoting a query that contains "PHP Fatal",
+		// for example). Other formats fall back to a search of the whole text.
+		$prefixes = array(
+			'PHP Fatal'                => 'fatal',
+			'PHP Warning'              => 'warning',
+			'PHP Notice'               => 'notice',
+			'PHP Deprecated'           => 'deprecated',
+			'PHP Parse'                => 'parse',
+			'WordPress database error' => 'database',
+		);
+
+		$kind    = '';
+		$trimmed = ltrim( $message );
+
+		foreach ( $prefixes as $prefix => $prefix_kind ) {
+			if ( 0 === strpos( $trimmed, $prefix ) ) {
+				$kind = $prefix_kind;
+				break;
+			}
 		}
 
-		if ( false !== strpos( $message, 'PHP Warning' ) || false !== strpos( $message, 'E_WARNING' ) ) {
-			return array( 'warning', __( 'PHP Warning', 'debug-log-manager' ), str_replace( array( 'PHP Warning: ', 'E_WARNING: ' ), '', $message ) );
+		if ( '' === $kind ) {
+			if ( false !== strpos( $message, 'PHP Fatal' ) || false !== strpos( $message, 'FATAL' ) || false !== strpos( $message, 'E_ERROR' ) ) {
+				$kind = 'fatal';
+			} elseif ( false !== strpos( $message, 'PHP Warning' ) || false !== strpos( $message, 'E_WARNING' ) ) {
+				$kind = 'warning';
+			} elseif ( false !== strpos( $message, 'PHP Notice' ) || false !== strpos( $message, 'E_NOTICE' ) ) {
+				$kind = 'notice';
+			} elseif ( false !== strpos( $message, 'PHP Deprecated' ) ) {
+				$kind = 'deprecated';
+			} elseif ( false !== strpos( $message, 'PHP Parse' ) || false !== strpos( $message, 'E_PARSE' ) ) {
+				$kind = 'parse';
+			} elseif ( false !== strpos( $message, 'EXCEPTION:' ) ) {
+				$kind = 'exception';
+			} elseif ( false !== strpos( $message, 'WordPress database error' ) ) {
+				$kind = 'database';
+			}
 		}
 
-		if ( false !== strpos( $message, 'PHP Notice' ) || false !== strpos( $message, 'E_NOTICE' ) ) {
-			return array( 'notice', __( 'PHP Notice', 'debug-log-manager' ), str_replace( array( 'PHP Notice: ', 'E_NOTICE: ' ), '', $message ) );
-		}
-
-		if ( false !== strpos( $message, 'PHP Deprecated' ) ) {
-			return array( 'deprecated', __( 'PHP Deprecated', 'debug-log-manager' ), str_replace( 'PHP Deprecated: ', '', $message ) );
-		}
-
-		if ( false !== strpos( $message, 'PHP Parse' ) || false !== strpos( $message, 'E_PARSE' ) ) {
-			return array( 'parse', __( 'PHP Parse', 'debug-log-manager' ), str_replace( array( 'PHP Parse error: ', 'E_PARSE: ' ), '', $message ) );
-		}
-
-		if ( false !== strpos( $message, 'EXCEPTION:' ) ) {
-			return array( 'exception', __( 'PHP Exception', 'debug-log-manager' ), str_replace( 'EXCEPTION: ', '', $message ) );
-		}
-
-		if ( false !== strpos( $message, 'WordPress database error' ) ) {
-			return array( 'database', __( 'Database', 'debug-log-manager' ), str_replace( 'WordPress database error ', '', $message ) );
+		switch ( $kind ) {
+			case 'fatal':
+				return array( 'fatal', __( 'PHP Fatal', 'debug-log-manager' ), str_replace( array( 'PHP Fatal error: ', 'PHP Fatal: ', 'FATAL ', 'E_ERROR: ' ), '', $message ) );
+			case 'warning':
+				return array( 'warning', __( 'PHP Warning', 'debug-log-manager' ), str_replace( array( 'PHP Warning: ', 'E_WARNING: ' ), '', $message ) );
+			case 'notice':
+				return array( 'notice', __( 'PHP Notice', 'debug-log-manager' ), str_replace( array( 'PHP Notice: ', 'E_NOTICE: ' ), '', $message ) );
+			case 'deprecated':
+				return array( 'deprecated', __( 'PHP Deprecated', 'debug-log-manager' ), str_replace( 'PHP Deprecated: ', '', $message ) );
+			case 'parse':
+				return array( 'parse', __( 'PHP Parse', 'debug-log-manager' ), str_replace( array( 'PHP Parse error: ', 'E_PARSE: ' ), '', $message ) );
+			case 'exception':
+				return array( 'exception', __( 'PHP Exception', 'debug-log-manager' ), str_replace( 'EXCEPTION: ', '', $message ) );
+			case 'database':
+				return array( 'database', __( 'Database', 'debug-log-manager' ), str_replace( 'WordPress database error ', '', $message ) );
 		}
 
 		return array( 'other', __( 'Other', 'debug-log-manager' ), $message );
@@ -2135,7 +2410,7 @@ class Debug_Log {
 		 * @since 2.6.0
 		 * @param string $ip Client IP from REMOTE_ADDR.
 		 */
-		$ip = (string) apply_filters( 'dlm_js_error_log_client_ip', $ip );
+		$ip = (string) apply_filters( 'debug_log_manager_js_error_log_client_ip', $ip );
 
 		$bucket = $ip;
 

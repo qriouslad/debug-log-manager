@@ -114,6 +114,7 @@ class Debug_Log_Manager {
 
 		// Register ajax calls
 		$this->debug_log = new DLM\Classes\Debug_Log;
+		add_action( DLM\Classes\Debug_Log::STRAY_LOG_HOOK, [ $this->debug_log, 'merge_stray_log' ] );
 		$this->wp_config = new DLM\Classes\WP_Config_Transformer;
 
 		// Protect the log directory and migrate the log file once per plugin version.

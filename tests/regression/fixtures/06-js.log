@@ -1,0 +1,3 @@
+[14-Dec-2026 09:05:00 UTC] JavaScript Error: Uncaught ReferenceError: foo is not defined in https://example.test/wp-content/themes/bricks/assets/js/main.js on line 12 column 3 at https://example.test/shop/
+[14-Dec-2026 09:05:01 UTC] [DLM JS] Uncaught TypeError: Cannot read properties of undefined (reading 'x') in https://example.test/wp-includes/js/jquery/jquery.min.js on line 2 column 31337 at https://example.test/wp-admin/index.php
+[14-Dec-2026 09:05:02 UTC] [DLM JS] Uncaught TypeError: Cannot read properties of undefined (reading 'x') in https://example.test/wp-includes/js/jquery/jquery.min.js on line 2 column 31337 at https://example.test/wp-admin/index.php

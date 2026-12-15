@@ -1,0 +1,10 @@
+[14-Dec-2026 09:01:00 UTC] PHP Fatal error:  Uncaught TypeError: dlmr_fake(): Argument #1 ($x) must be of type int, string given, called in {ABSPATH}wp-includes/class-wp-hook.php on line 324 and defined in {ABSPATH}wp-content/plugins/debug-log-manager/bootstrap.php:12
+Stack trace:
+#0 {ABSPATH}wp-includes/class-wp-hook.php(324): dlmr_fake('a')
+#1 {ABSPATH}wp-includes/class-wp-hook.php(348): WP_Hook->apply_filters(NULL, Array)
+#2 {ABSPATH}wp-settings.php(700): do_action('init')
+#3 {main}
+  thrown in {ABSPATH}wp-content/plugins/debug-log-manager/bootstrap.php on line 12
+[14-Dec-2026 09:01:01 UTC] PHP Warning:  Undefined variable $x in {ABSPATH}wp-content/plugins/debug-log-manager/classes/class-debug-log.php on line 50
+[14-Dec-2026 09:01:02 UTC] PHP Parse error:  syntax error, unexpected token "}" in {ABSPATH}wp-content/plugins/debug-log-manager/uninstall.php on line 3
+[14-Dec-2026 09:01:03 UTC] EXCEPTION: Something threw in a plugin

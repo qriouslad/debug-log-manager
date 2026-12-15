@@ -18,7 +18,7 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
  *
  * @since 2.6.0
  */
-function dlm_uninstall_delete_options() {
+function debug_log_manager_uninstall_delete_options() {
 
 	$option_names = array(
 		'debug_log_manager',
@@ -30,6 +30,7 @@ function dlm_uninstall_delete_options() {
 		'dlm_version',
 		'dlm_js_log_rate',
 		'dlm_upgrade_lock',
+		'dlm_stray_log_path',
 	);
 
 	foreach ( $option_names as $option_name ) {
@@ -44,7 +45,7 @@ function dlm_uninstall_delete_options() {
  *
  * @since 2.6.0
  */
-function dlm_uninstall_delete_log_directory() {
+function debug_log_manager_uninstall_delete_log_directory() {
 
 	$upload_dir = wp_upload_dir( null, false );
 
@@ -91,11 +92,11 @@ function dlm_uninstall_delete_log_directory() {
  *
  * @since 2.6.0
  */
-function dlm_uninstall() {
+function debug_log_manager_uninstall() {
 
 	if ( ! is_multisite() ) {
-		dlm_uninstall_delete_options();
-		dlm_uninstall_delete_log_directory();
+		debug_log_manager_uninstall_delete_options();
+		debug_log_manager_uninstall_delete_log_directory();
 		return;
 	}
 
@@ -110,11 +111,11 @@ function dlm_uninstall() {
 
 	foreach ( $site_ids as $site_id ) {
 		switch_to_blog( $site_id );
-		dlm_uninstall_delete_options();
-		dlm_uninstall_delete_log_directory();
+		debug_log_manager_uninstall_delete_options();
+		debug_log_manager_uninstall_delete_log_directory();
 		restore_current_blog();
 	}
 
 }
 
-dlm_uninstall();
+debug_log_manager_uninstall();
