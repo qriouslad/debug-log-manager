@@ -148,6 +148,13 @@
       "path_regex": "^(r01-r02-main-page:data\\.probe_js|r10-file-editor:data\\.section_visible_after_reload)$"
     },
     {
+      "id": "type-filter-multi-select",
+      "reason": "The error type filter became a checkbox list, so several types (e.g. PHP Notice + PHP Deprecated) can be hidden at once. 2.5.4 could show only one type or all; this check has no 2.5.4 counterpart.",
+      "path_regex": "^r01-r02-main-page:check\\.Type filter hides Notice \\+ Deprecated and keeps the rest$",
+      "a_regex": "^<absent>$",
+      "b_regex": "^pass$"
+    },
+    {
       "id": "trim-streamed",
       "reason": "2.5.4's trim read the whole log into memory and died (out of memory at 512M on a 384 MB cap). 2.6.0 streams the trim; its result has its own checks, which must pass.",
       "path_regex": "^r14-trim:"

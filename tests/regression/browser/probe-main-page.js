@@ -56,11 +56,36 @@
 	t.search( '' ).draw();
 	ok( 'Clearing search restores all rows', t.rows( { search: 'applied' } ).count() === total );
 
-	// Type filter.
-	const select = document.getElementById( 'errorTypeFilter' );
-	data.type_filter_options = select ? [ ...select.options ].map( ( o ) => o.value ) : null;
-	data.type_filter_in_search_bar = !! ( select && select.closest( '.dataTables_filter' ) );
+	// Type filter. 2.5.x has a <select> (one type or all); 2.6.0 has a checkbox
+	// panel. Both record the same shape: '' (all) plus one entry per type label.
+	const filterEl = document.getElementById( 'errorTypeFilter' );
+	const select = filterEl && 'SELECT' === filterEl.tagName ? filterEl : null;
+	const boxes = filterEl && ! select ? [ ...filterEl.querySelectorAll( 'input[type="checkbox"]' ) ] : [];
+	data.type_filter_options = select ? [ ...select.options ].map( ( o ) => o.value ) : ( filterEl ? [ '' ].concat( boxes.map( ( b ) => b.getAttribute( 'data-label' ) ) ) : null );
+	data.type_filter_in_search_bar = !! ( filterEl && filterEl.closest( '.dataTables_filter' ) );
 	const filterResults = {};
+	if ( boxes.length ) {
+		const typeOf = ( r ) => $( '<div>' ).html( r[ 1 ] ).text().trim();
+		for ( const box of boxes ) {
+			const label = box.getAttribute( 'data-label' );
+			$( box ).closest( '.dlm-type-filter-item' ).find( '.dlm-type-filter-only' ).trigger( 'click' );
+			const rows = t.rows( { search: 'applied' } ).data().toArray();
+			const allMatch = rows.every( ( r ) => typeOf( r ) === label );
+			filterResults[ label ] = allMatch;
+			ok( 'Type filter "' + label + '" shows only that type', allMatch );
+		}
+		$( filterEl ).find( '.dlm-type-filter-all' ).trigger( 'click' );
+		filterResults[ '(all)' ] = t.rows( { search: 'applied' } ).count() === total;
+		ok( 'Type filter "All" shows only that type', filterResults[ '(all)' ] );
+		// 2.6.0 only: hide two types, the rest stay visible.
+		const hide = boxes.filter( ( b ) => [ 'notice', 'deprecated' ].includes( b.value ) );
+		$( hide ).prop( 'checked', false ).trigger( 'change' );
+		const hiddenLabels = hide.map( ( b ) => b.getAttribute( 'data-label' ) );
+		const expected = t.rows().data().toArray().filter( ( r ) => ! hiddenLabels.includes( typeOf( r ) ) ).length;
+		ok( 'Type filter hides Notice + Deprecated and keeps the rest', t.rows( { search: 'applied' } ).count() === expected );
+		$( filterEl ).find( '.dlm-type-filter-all' ).trigger( 'click' );
+		ok( 'Type filter reset restores all rows', t.rows( { search: 'applied' } ).count() === total );
+	}
 	if ( select ) {
 		for ( const value of data.type_filter_options ) {
 			$( select ).val( value ).trigger( 'change' );

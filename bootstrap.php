@@ -128,6 +128,7 @@ class Debug_Log_Manager {
 		add_action( 'wp_ajax_toggle_js_error_logging', [ $this->debug_log, 'toggle_js_error_logging' ] );
 		add_action( 'wp_ajax_toggle_script_debug_modification_status', [ $this->debug_log, 'toggle_script_debug_modification_status' ] );
 		add_action( 'wp_ajax_toggle_process_non_utc_timezones_status', [ $this->debug_log, 'toggle_process_non_utc_timezones_status' ] );
+		add_action( 'wp_ajax_save_error_type_filter', [ $this->debug_log, 'save_error_type_filter' ] );
 		add_action( 'wp_ajax_log_js_errors', [ $this->debug_log, 'log_js_errors' ] );
 		add_action( 'wp_ajax_nopriv_log_js_errors', [ $this->debug_log, 'log_js_errors' ] );
 		
@@ -504,6 +505,14 @@ class Debug_Log_Manager {
 					'toggleJsErrorLogging'			=> wp_create_nonce( 'dlm_toggle_js_error_logging' ),
 					'toggleScriptDebugMod'			=> wp_create_nonce( 'dlm_toggle_script_debug_mod' ),
 					'toggleProcessNonUtcTimezones'	=> wp_create_nonce( 'dlm_toggle_process_non_utc_timezones' ),
+					'saveErrorTypeFilter'			=> wp_create_nonce( 'dlm_save_error_type_filter' ),
+				),
+				// Labels for the error type filter button.
+				'typeFilter'		=> array(
+					'allTypes'	=> __( 'All Types', 'debug-log-manager' ),
+					'noTypes'	=> __( 'No Types', 'debug-log-manager' ),
+					/* translators: 1: number of error types shown, 2: total number of error types */
+					'someTypes'	=> __( '%1$s of %2$s Types', 'debug-log-manager' ),
 				),
 				'jsErrorLogging'	=> array(
 					'status'	=> '',

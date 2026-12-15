@@ -5,15 +5,15 @@
 
 	// POST an admin AJAX action with its own nonce. Responses come from
 	// wp_send_json_success() / wp_send_json_error().
-	function dlmRequest( action, nonceKey ) {
+	function dlmRequest( action, nonceKey, extraData ) {
 		return $.ajax({
 			url: ajaxurl,
 			method: 'POST',
 			dataType: 'json',
-			data: {
+			data: $.extend( {}, extraData, {
 				'action': action,
 				'nonce': dlmVars.nonces[nonceKey]
-			}
+			})
 		});
 	}
 
@@ -335,21 +335,101 @@
 			}
 		});
 
+		// Labels of the error types the user has unchecked.
+		var $typeFilter = $("#errorTypeFilter");
+		var $typeFilterToggle = $typeFilter.find(".dlm-type-filter-toggle");
+		var $typeFilterPanel = $typeFilter.find(".dlm-type-filter-panel");
+		var $typeCheckboxes = $typeFilter.find('input[type="checkbox"]');
+		var hiddenTypeLabels = {};
+		var saveTypeFilterTimer = null;
+
+		function refreshHiddenTypes() {
+			hiddenTypeLabels = {};
+			$typeCheckboxes.not(":checked").each(function () {
+				hiddenTypeLabels[ $(this).attr("data-label") ] = true;
+			});
+
+			var total = $typeCheckboxes.length;
+			var shown = $typeCheckboxes.filter(":checked").length;
+			var text = dlmVars.typeFilter.allTypes;
+
+			if ( 0 === shown ) {
+				text = dlmVars.typeFilter.noTypes;
+			} else if ( shown < total ) {
+				text = dlmVars.typeFilter.someTypes.replace( '%1$s', shown ).replace( '%2$s', total );
+			}
+
+			$typeFilterToggle.find(".dlm-type-filter-text").text( text );
+			$typeFilterToggle.toggleClass( "dlm-type-filter-active", shown < total );
+		}
+
+		function saveTypeFilter() {
+			clearTimeout( saveTypeFilterTimer );
+			saveTypeFilterTimer = setTimeout( function () {
+				var hidden = $typeCheckboxes.not(":checked").map(function () {
+					return this.value;
+				}).get();
+				dlmRequest( 'save_error_type_filter', 'saveErrorTypeFilter', { hidden: hidden } ).done( function( response ) {
+					if ( ! response || ! response.success ) {
+						dlmShowError( response );
+					}
+				}).fail( dlmShowError );
+			}, 400 );
+		}
+
+		function applyTypeFilter() {
+			refreshHiddenTypes();
+			debugLogTable.draw();
+			saveTypeFilter();
+		}
+
+		function setTypeFilterPanel( open ) {
+			$typeFilterPanel.prop( "hidden", ! open );
+			$typeFilterToggle.attr( "aria-expanded", open ? "true" : "false" );
+		}
+
 		$.fn.dataTable.ext.search.push(
 			function (settings, data, dataIndex) {
-				var selectedItem = $("#errorTypeFilter").val();
-				var errorType = data[errorTypeIndex];
-				if (selectedItem === "" || errorType.includes(selectedItem)) {
+				if ( 'debug-log' !== settings.nTable.id ) {
 					return true;
 				}
-				return false;
+				return ! hiddenTypeLabels[ $.trim( data[errorTypeIndex] ) ];
 			}
 		);
 
-		$("#errorTypeFilter").change(function (e) {
-			debugLogTable.draw();
+		$typeFilterToggle.on("click", function () {
+			setTypeFilterPanel( $typeFilterPanel.prop("hidden") );
 		});
 
+		$typeCheckboxes.on("change", applyTypeFilter);
+
+		$typeFilter.on("click", ".dlm-type-filter-all, .dlm-type-filter-none", function () {
+			$typeCheckboxes.prop( "checked", $(this).hasClass("dlm-type-filter-all") );
+			applyTypeFilter();
+		});
+
+		$typeFilter.on("click", ".dlm-type-filter-only", function () {
+			var $own = $(this).closest(".dlm-type-filter-item").find('input[type="checkbox"]');
+			$typeCheckboxes.prop( "checked", false );
+			$own.prop( "checked", true );
+			applyTypeFilter();
+		});
+
+		// Close the panel on an outside click or Escape.
+		$(document).on("click", function (e) {
+			if ( ! $typeFilterPanel.prop("hidden") && ! $.contains( $typeFilter[0], e.target ) ) {
+				setTypeFilterPanel( false );
+			}
+		});
+
+		$typeFilter.on("keydown", function (e) {
+			if ( 'Escape' === e.key && ! $typeFilterPanel.prop("hidden") ) {
+				setTypeFilterPanel( false );
+				$typeFilterToggle.trigger("focus");
+			}
+		});
+
+		refreshHiddenTypes();
 		debugLogTable.draw();
 
 		// Disable auto-refresh if pagination button is clicked, otherwise it will cause the refresh to return pagination to page 1

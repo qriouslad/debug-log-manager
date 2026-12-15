@@ -90,6 +90,14 @@ Debug Log Manager is built using the excellent [WPConfigTransformer class](https
 
 ## Changelog
 
+### 2.6.0 (2026.12.22)
+
+* Added: The error type filter on the log page is now a checkbox list, so you can show or hide each error type separately, for example hide PHP Notice and PHP Deprecated and keep everything else. Each user's choice is saved. 
+
+* Security: Hardened Debug Log Manager across log storage, error reporting, and admin controls. Debug log files now use stronger random filenames, block direct web downloads on Apache and IIS via .htaccess and web.config, and use random temporary filenames while auto-trimming. Fixed issues where specially crafted frontend JavaScript error reports could bypass rate limits, spoof PHP error entries, or slow down the admin dashboard. Restricted access on WordPress Multisite networks to Super Admins, switched admin actions to secure POST requests with per-action nonces, hardened wp-config.php editing, and ensured DLM debug constants are cleanly removed from wp-config.php if the plugin is deactivated while logging is still on.
+
+* Fixed: Upgrading from 2.5.4 or earlier now cleans up the debug constants and log files older versions left behind, auto-trimming no longer runs out of memory on large logs, and the log viewer shows the correct WordPress core file path, working source links for file.php:123 locations, full fatal error messages and intact print_r() dumps. Log parsing is about 2.5 times faster, and settings toggles respond immediately.
+
 ### 2.5.4 (2026.12.15)
 
 * Security: Fixed Stored Cross-Site Scripting (CVE-2026-135674) in JavaScript error log entries. A tag written with whitespace after `<` could pass the write-time filters and be rebuilt into HTML on the dashboard widget and the log page. Log entries are now always shown as escaped text, and such tags are also stripped before they are written. Props to Mohamed Amgad Khater (mamgad) for responsible disclosing it via Wordfence.

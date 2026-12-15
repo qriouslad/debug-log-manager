@@ -114,6 +114,13 @@ class Debug_Log {
 	 */
 	const STRAY_LOG_HOOK = 'dlm_merge_stray_log';
 
+	/**
+	 * User meta holding the error type keys the user hides in the log viewer.
+	 *
+	 * @since 2.6.0
+	 */
+	const HIDDEN_TYPES_META = 'dlm_hidden_error_types';
+
 	// The wp_config object
 	private $wp_config;
 
@@ -200,6 +207,89 @@ class Debug_Log {
 		$log_info = self::get_logging_info();
 
 		return ( 'enabled' === $log_info['status'] );
+
+	}
+
+	/* ----------------------------------------------------------------------
+	 * Error types
+	 * ------------------------------------------------------------------- */
+
+	/**
+	 * Error types shown in the log viewer, as key => translated label. The
+	 * labels are the ones classify_message() gives each entry.
+	 *
+	 * @since 2.6.0
+	 * @return array
+	 */
+	public static function get_error_types() {
+
+		return array(
+			'fatal'      => __( 'PHP Fatal', 'debug-log-manager' ),
+			'warning'    => __( 'PHP Warning', 'debug-log-manager' ),
+			'notice'     => __( 'PHP Notice', 'debug-log-manager' ),
+			'deprecated' => __( 'PHP Deprecated', 'debug-log-manager' ),
+			'parse'      => __( 'PHP Parse', 'debug-log-manager' ),
+			'exception'  => __( 'PHP Exception', 'debug-log-manager' ),
+			'database'   => __( 'Database', 'debug-log-manager' ),
+			'js'         => __( 'JavaScript', 'debug-log-manager' ),
+			'other'      => __( 'Other', 'debug-log-manager' ),
+		);
+
+	}
+
+	/**
+	 * Keep only known error type keys.
+	 *
+	 * @since 2.6.0
+	 * @param mixed $keys Type keys.
+	 * @return array
+	 */
+	private static function sanitize_error_type_keys( $keys ) {
+
+		if ( ! is_array( $keys ) ) {
+			return array();
+		}
+
+		$keys = array_map( 'sanitize_key', array_filter( $keys, 'is_string' ) );
+
+		return array_values( array_intersect( array_keys( self::get_error_types() ), $keys ) );
+
+	}
+
+	/**
+	 * Error type keys the current user hides in the log viewer. Empty means
+	 * every type is shown.
+	 *
+	 * @since 2.6.0
+	 * @return array
+	 */
+	public static function get_hidden_error_types() {
+
+		return self::sanitize_error_type_keys( get_user_meta( get_current_user_id(), self::HIDDEN_TYPES_META, true ) );
+
+	}
+
+	/**
+	 * Save which error types the current user hides in the log viewer.
+	 *
+	 * @since 2.6.0
+	 */
+	public function save_error_type_filter() {
+
+		$this->verify_admin_ajax_request( 'dlm_save_error_type_filter' );
+
+		// Sanitized by sanitize_error_type_keys(): only known type keys are kept.
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		$hidden  = isset( $_POST['hidden'] ) ? self::sanitize_error_type_keys( wp_unslash( (array) $_POST['hidden'] ) ) : array();
+		$user_id = get_current_user_id();
+
+		if ( empty( $hidden ) ) {
+			delete_user_meta( $user_id, self::HIDDEN_TYPES_META );
+		} else {
+			update_user_meta( $user_id, self::HIDDEN_TYPES_META, $hidden );
+		}
+
+		wp_send_json_success( array( 'hidden' => $hidden ) );
 
 	}
 
@@ -1948,20 +2038,41 @@ class Debug_Log {
 	 */
 	public function get_entries_datatable() {
 
+		$error_types  = self::get_error_types();
+		$hidden_types = self::get_hidden_error_types();
+		$shown_count  = count( $error_types ) - count( $hidden_types );
+
+		if ( 0 === count( $hidden_types ) ) {
+			$toggle_text = __( 'All Types', 'debug-log-manager' );
+		} elseif ( 0 === $shown_count ) {
+			$toggle_text = __( 'No Types', 'debug-log-manager' );
+		} else {
+			/* translators: 1: number of error types shown, 2: total number of error types */
+			$toggle_text = sprintf( __( '%1$s of %2$s Types', 'debug-log-manager' ), number_format_i18n( $shown_count ), number_format_i18n( count( $error_types ) ) );
+		}
+
 		?>
 		<div>
-			<select id="errorTypeFilter" class="dlm-error-type-filter">
-				<option value=""><?php esc_html_e( 'All Types', 'debug-log-manager' ); ?></option>
-				<option value="<?php esc_attr_e( 'PHP Fatal', 'debug-log-manager' ); ?>"><?php esc_html_e( 'PHP Fatal', 'debug-log-manager' ); ?></option>
-				<option value="<?php esc_attr_e( 'PHP Warning', 'debug-log-manager' ); ?>"><?php esc_html_e( 'PHP Warning', 'debug-log-manager' ); ?></option>
-				<option value="<?php esc_attr_e( 'PHP Notice', 'debug-log-manager' ); ?>"><?php esc_html_e( 'PHP Notice', 'debug-log-manager' ); ?></option>
-				<option value="<?php esc_attr_e( 'PHP Deprecated', 'debug-log-manager' ); ?>"><?php esc_html_e( 'PHP Deprecated', 'debug-log-manager' ); ?></option>
-				<option value="<?php esc_attr_e( 'PHP Parse', 'debug-log-manager' ); ?>"><?php esc_html_e( 'PHP Parse', 'debug-log-manager' ); ?></option>
-				<option value="<?php esc_attr_e( 'PHP Exception', 'debug-log-manager' ); ?>"><?php esc_html_e( 'PHP Exception', 'debug-log-manager' ); ?></option>
-				<option value="<?php esc_attr_e( 'Database', 'debug-log-manager' ); ?>"><?php esc_html_e( 'Database', 'debug-log-manager' ); ?></option>
-				<option value="<?php esc_attr_e( 'JavaScript', 'debug-log-manager' ); ?>"><?php esc_html_e( 'JavaScript', 'debug-log-manager' ); ?></option>
-				<option value="<?php esc_attr_e( 'Other', 'debug-log-manager' ); ?>"><?php esc_html_e( 'Other', 'debug-log-manager' ); ?></option>
-			</select>
+			<div id="errorTypeFilter" class="dlm-error-type-filter">
+				<button type="button" class="button dlm-type-filter-toggle<?php echo empty( $hidden_types ) ? '' : ' dlm-type-filter-active'; ?>" aria-expanded="false" aria-controls="dlm-type-filter-panel" aria-haspopup="true">
+					<span class="dlm-type-filter-text"><?php echo esc_html( $toggle_text ); ?></span>
+				</button>
+				<div id="dlm-type-filter-panel" class="dlm-type-filter-panel" role="group" aria-label="<?php esc_attr_e( 'Error types to show', 'debug-log-manager' ); ?>" hidden>
+					<div class="dlm-type-filter-actions">
+						<button type="button" class="button-link dlm-type-filter-all"><?php esc_html_e( 'Show all', 'debug-log-manager' ); ?></button>
+						<button type="button" class="button-link dlm-type-filter-none"><?php esc_html_e( 'Hide all', 'debug-log-manager' ); ?></button>
+					</div>
+					<?php foreach ( $error_types as $type_key => $type_label ) : ?>
+						<div class="dlm-type-filter-item">
+							<label>
+								<input type="checkbox" value="<?php echo esc_attr( $type_key ); ?>" data-label="<?php echo esc_attr( $type_label ); ?>" <?php checked( ! in_array( $type_key, $hidden_types, true ) ); ?> />
+								<span class="dlm-type-filter-label"><?php echo esc_html( $type_label ); ?></span>
+							</label>
+							<button type="button" class="button-link dlm-type-filter-only" aria-label="<?php /* translators: %s: error type, e.g. PHP Notice */ echo esc_attr( sprintf( __( 'Show only %s', 'debug-log-manager' ), $type_label ) ); ?>"><?php esc_html_e( 'Only', 'debug-log-manager' ); ?></button>
+						</div>
+					<?php endforeach; ?>
+				</div>
+			</div>
 		</div>
 		<table id="debug-log" class="wp-list-table widefat striped">
 			<thead>

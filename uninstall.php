@@ -94,6 +94,9 @@ function debug_log_manager_uninstall_delete_log_directory() {
  */
 function debug_log_manager_uninstall() {
 
+	// User meta is shared by every site in a network, so delete it once.
+	delete_metadata( 'user', 0, 'dlm_hidden_error_types', '', true );
+
 	if ( ! is_multisite() ) {
 		debug_log_manager_uninstall_delete_options();
 		debug_log_manager_uninstall_delete_log_directory();
