@@ -1,0 +1,2 @@
+[14-Dec-2026 09:03:00 UTC] WordPress database error Table 'wp.wp_nope' doesn't exist for query SELECT * FROM wp_nope WHERE id = 1 made by require('wp-blog-header.php'), wp, WP->main, do_action_ref_array('wp'), WP_Hook->do_action, dlmr_query
+[14-Dec-2026 09:03:01 UTC] WordPress database error Illegal mix of collations (utf8mb4_unicode_ci,IMPLICIT) and (utf8mb4_unicode_520_ci,IMPLICIT) for operation '=' for query SELECT 1 made by require_once('wp-admin/admin.php')

@@ -292,10 +292,123 @@ table.dataTable tfoot th {
     min-width: 52px;
 }
 
-.wp-core-ui select.dlm-error-type-filter {
+/* Error type filter: button + checkbox panel */
+
+.dlm-error-type-filter {
+    position: relative;
+    display: inline-block;
     margin-left: 6px;
+    vertical-align: middle;
+    text-align: left;
+}
+
+/* Looks like WP core's <select>, with the same chevron (arrow-down-alt2 from Dashicons). */
+.wp-core-ui .dlm-error-type-filter .dlm-type-filter-toggle {
     min-height: 40px;
+    padding: 0 32px 0 12px;
+    font-size: 14px;
+    line-height: 38px;
+    color: #2c3338;
     border-color: #aaa;
+    background: #fff url(data:image/svg+xml;charset=US-ASCII,%3Csvg%20width%3D%2220%22%20height%3D%2220%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Cpath%20d%3D%22M5%206l5%205%205-5%202%201-7%207-7-7%202-1z%22%20fill%3D%22%232c3338%22%2F%3E%3C%2Fsvg%3E) no-repeat right 8px top 55%;
+    background-size: 16px 16px;
+}
+
+.wp-core-ui .dlm-error-type-filter .dlm-type-filter-toggle:hover {
+    border-color: #2c3338;
+}
+
+/* Some types are hidden. */
+.wp-core-ui .dlm-error-type-filter .dlm-type-filter-toggle.dlm-type-filter-active {
+    color: var(--wp-admin-theme-color, #2271b1);
+    border-color: var(--wp-admin-theme-color, #2271b1);
+    box-shadow: 0 0 0 1px var(--wp-admin-theme-color, #2271b1);
+    background-image: url(data:image/svg+xml;charset=US-ASCII,%3Csvg%20width%3D%2220%22%20height%3D%2220%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Cpath%20d%3D%22M5%206l5%205%205-5%202%201-7%207-7-7%202-1z%22%20fill%3D%22%232271b1%22%2F%3E%3C%2Fsvg%3E);
+}
+
+.dlm-type-filter-panel {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    z-index: 100;
+    min-width: 200px;
+    padding: 8px 0;
+    background: #fff;
+    border: 1px solid #c3c4c7;
+    border-radius: 4px;
+    box-shadow: 0 3px 12px rgba(0, 0, 0, .15);
+}
+
+.dlm-type-filter-panel[hidden] {
+    display: none;
+}
+
+.dlm-type-filter-actions {
+    display: flex;
+    justify-content: space-between;
+    padding: 0 12px 8px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid #f0f0f1;
+}
+
+.dlm-type-filter-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+}
+
+.dlm-type-filter-item:hover {
+    background: #f6f7f7;
+}
+
+.dlm-type-filter-item label {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 0;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+/* The on/off switches hide every checkbox (see above). Show these ones. */
+.dlm-type-filter-item input[type="checkbox"] {
+    display: inline-block;
+    margin: 0;
+}
+
+/* WP 7.x draws a white tick on var(--wp-admin-theme-color), which is unset
+   without an admin colour scheme; older WP drew a blue tick on white. Give the
+   box its own fill and white tick so it shows either way. */
+.dlm-type-filter-item input[type="checkbox"]:checked {
+    background: var(--wp-admin-theme-color, #2271b1);
+    border-color: var(--wp-admin-theme-color, #2271b1);
+}
+
+.dlm-type-filter-item input[type="checkbox"]:checked::before {
+    content: url(data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2020%2020%27%3E%3Cpath%20d%3D%27M14.83%204.89l1.34.94-5.81%208.38H9.02L5.78%209.67l1.34-1.25%202.57%202.4z%27%20fill%3D%27%23ffffff%27%2F%3E%3C%2Fsvg%3E);
+    content: url(data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2020%2020%27%3E%3Cpath%20d%3D%27M14.83%204.89l1.34.94-5.81%208.38H9.02L5.78%209.67l1.34-1.25%202.57%202.4z%27%20fill%3D%27%23ffffff%27%2F%3E%3C%2Fsvg%3E) / "";
+    float: left;
+    display: inline-block;
+    width: 1.3125rem;
+    height: 1.3125rem;
+    margin: -0.1875rem 0 0 -0.25rem;
+}
+
+.dlm-type-filter-item input[type="checkbox"]:not(:checked) + .dlm-type-filter-label {
+    color: #8c8f94;
+}
+
+.wp-core-ui .dlm-type-filter-item .dlm-type-filter-only {
+    margin-left: 12px;
+    font-size: 12px;
+    opacity: 0;
+}
+
+.wp-core-ui .dlm-type-filter-item:hover .dlm-type-filter-only,
+.wp-core-ui .dlm-type-filter-item:focus-within .dlm-type-filter-only {
+    opacity: 1;
 }
 
 /* Button Style - Outlined */

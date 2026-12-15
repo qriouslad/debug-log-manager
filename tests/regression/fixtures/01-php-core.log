@@ -1,0 +1,5 @@
+[14-Dec-2026 09:00:01 UTC] PHP Warning:  Undefined array key "foo" in {ABSPATH}wp-includes/class-wp-query.php on line 1234
+[14-Dec-2026 09:00:02 UTC] PHP Notice:  Function _load_textdomain_just_in_time was called <strong>incorrectly</strong>. Translation loading for the <code>woocommerce</code> domain was triggered too early. Please see <a href="https://developer.wordpress.org/advanced-administration/debug/debug-wordpress/">Debugging in WordPress</a> for more information. (This message was added in version 6.7.0.) in {ABSPATH}wp-includes/functions.php on line 6374
+[14-Dec-2026 09:00:03 UTC] PHP Deprecated:  strlen(): Passing null to parameter #1 ($string) of type string is deprecated in {ABSPATH}wp-includes/formatting.php on line 4489
+[14-Dec-2026 09:00:04 UTC] PHP Warning:  Undefined array key "foo" in {ABSPATH}wp-includes/class-wp-query.php on line 1234
+[14-Dec-2026 09:00:05 UTC] PHP Warning:  Attempt to read property "ID" on null in {ABSPATH}wp-admin/includes/post.php on line 77

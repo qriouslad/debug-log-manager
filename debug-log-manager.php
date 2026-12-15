@@ -4,13 +4,15 @@
  * Plugin Name:       Debug Log Manager
  * Plugin URI:        https://wordpress.org/plugins/debug-log-manager/
  * Description:       Log errors via WP_DEBUG. Create, view and clear debug.log file.
- * Version:           2.5.4
+ * Version:           2.6.0
  * Author:            Bowo
  * Author URI:        https://bowo.io
  * License:           GPL-2.0+
  * License URI:       http://www.gnu.org/licenses/gpl-2.0.txt
  * Text Domain:       debug-log-manager
  * Domain Path:       /languages
+ * Requires at least: 4.9
+ * Requires PHP:      7.0
  */
 
 // If this file is called directly, abort.
@@ -18,7 +20,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'DLM__VERSION', '2.5.4' );
+define( 'DLM__VERSION', '2.6.0' );
 define( 'DLM__SLUG', 'debug-log-manager' );
 define( 'DLM__URL', plugins_url( '/', __FILE__ ) ); // e.g. https://www.example.com/wp-content/plugins/this-plugin/
 define( 'DLM__PATH', plugin_dir_path( __FILE__ ) ); // e.g. /home/user/apps/wp-root/wp-content/plugins/this-plugin/
@@ -36,36 +38,19 @@ spl_autoload_register( 'dlm_autoloader' );
  */
 function dlm_autoloader( $class_name ) {
 
-    $namespace = 'DLM';
+    // Only load this plugin's own classes, from an explicit map.
+    static $class_map = array(
+        'DLM\\Classes\\Activation'            => 'classes/class-activation.php',
+        'DLM\\Classes\\Deactivation'          => 'classes/class-deactivation.php',
+        'DLM\\Classes\\Debug_Log'             => 'classes/class-debug-log.php',
+        'DLM\\Classes\\Log_Trimmer'           => 'classes/class-log-trimmer.php',
+        'DLM\\Classes\\WP_Config_Transformer' => 'classes/class-wp-config-transformer.php',
+    );
 
-    // Only process classes within this plugin's namespace
+    $class_name = ltrim( $class_name, '\\' );
 
-    if ( false !== strpos( $class_name, $namespace ) ) {
-
-        // Assemble file path for the class
-
-        // \DLM\Classes\The_Name => \Classes\The_Name
-        $path = str_replace( $namespace, "", $class_name );
-
-        // \Classes\The_Name => /classes/the_name
-        $path = str_replace( "\\", DIRECTORY_SEPARATOR, strtolower( $path ) );
-
-        // /classes/the_name =>  /classes/the-name.php
-        $path = str_replace( "_", "-", $path ) . '.php';
-
-        // /classes/the-name.php => /classes/class-the-name.php
-        $path = str_replace( "classes" . DIRECTORY_SEPARATOR, "classes" . DIRECTORY_SEPARATOR . "class-", $path );
-
-        // Remove first '/'
-        $path = substr( $path, 1 );
-
-        // Get /plugin-path/classes/class-the-name.php
-        $path = DLM__PATH . $path;
-
-        if ( file_exists( $path ) ) {
-            require_once( $path );
-        }
-
+    if ( isset( $class_map[ $class_name ] ) ) {
+        require_once DLM__PATH . $class_map[ $class_name ];
     }
 
 }

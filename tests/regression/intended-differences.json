@@ -1,0 +1,283 @@
+{
+  "_doc": "A/B differences that are intended in 2.6.0. state rules match flattened result paths ('<result file>:<path>') and the A/B values ('<absent>' when missing). parser rules classify parsed log entries found in only one run (side a = 2.5.4, b = 2.6.x). Every rule must name the 2.6.0 change it covers.",
+  "state": [
+    {
+      "id": "log-file-renamed",
+      "reason": "Legacy timestamp-based log names are migrated to {host}_{32 hex}_debug.log with mode 0640.",
+      "path_regex": "(state(_after)?\\.file_path|constants(_after_seed)?\\.WP_DEBUG_LOG|import\\.constants\\.WP_DEBUG_LOG)$",
+      "a_regex": "legacy-digits",
+      "b_regex": "random32"
+    },
+    {
+      "id": "log-file-renamed-listing-old",
+      "reason": "Same migration, seen in the log directory listing (old name gone).",
+      "path_regex": "log_dir_files\\.LIVE_LOG\\(legacy-digits\\)$",
+      "b_regex": "^<absent>$"
+    },
+    {
+      "id": "log-file-renamed-listing-new",
+      "reason": "Same migration, seen in the log directory listing (new name, 0640).",
+      "path_regex": "log_dir_files\\.LIVE_LOG\\(random32\\)$",
+      "a_regex": "^<absent>$",
+      "b_regex": "^0640$"
+    },
+    {
+      "id": "log-dir-server-rules",
+      "reason": "The log directory gets .htaccess and web.config deny rules.",
+      "path_regex": "log_dir_files\\.(\\.htaccess|web\\.config)$",
+      "a_regex": "^<absent>$"
+    },
+    {
+      "id": "dlm-version-option",
+      "reason": "New dlm_version option drives the upgrade routine.",
+      "path_regex": "dlm_version_opt$",
+      "a_regex": "^false$",
+      "b_regex": "^true$"
+    },
+    {
+      "id": "dlm-version-option-listed",
+      "reason": "New dlm_version option drives the upgrade routine.",
+      "path_regex": "(options_present|snapshot\\.options)\\.\\d+$",
+      "b_regex": "^dlm_version$"
+    },
+    {
+      "id": "deactivation-keeps-settings",
+      "reason": "Deactivation no longer deletes settings; uninstall.php does that.",
+      "path_regex": "^r15-lifecycle-deactivate:data\\.(state\\.options\\.[a-z_]+|state\\.file_path|state\\.logging_status|state\\.live_log_exists|options_present\\.\\d+)$",
+      "a_regex": "^(<absent>|null|false)$"
+    },
+    {
+      "id": "deactivation-removes-constants",
+      "reason": "Deactivation removes the debug constants DLM added (2.5.4 left them in wp-config.php, so they were still there after reactivation), keeping a user-set DISALLOW_FILE_EDIT=true.",
+      "path_regex": "^r15-lifecycle-(de)?activate:data\\.state\\.constants(\\.(WP_DEBUG|WP_DEBUG_LOG|WP_DEBUG_DISPLAY|SCRIPT_DEBUG|DISALLOW_FILE_EDIT))?$",
+      "b_regex": "^(<absent>|true|\\[\\])$"
+    },
+    {
+      "id": "action-link-capability",
+      "reason": "The Plugins-screen 'View Debug Log' link is only added for users who can manage DLM.",
+      "path_regex": "roles\\.(editor|subscriber)\\.(action_link|action_link_target)$",
+      "b_regex": "^(false|<absent>)$"
+    },
+    {
+      "id": "import-appends",
+      "reason": "Enabling logging appends an existing debug log instead of overwriting the DLM log.",
+      "path_regex": "^r07-import-check(-[a-z]+)?:data\\.import\\.prior_content_kept$",
+      "a_regex": "^false$",
+      "b_regex": "^true$"
+    },
+    {
+      "id": "import-custom-path",
+      "reason": "A quoted custom WP_DEBUG_LOG path is unquoted, so its entries are imported (2.5.4 never matched the quoted value).",
+      "path_regex": "^r07-import-check(-[a-z]+)?:data\\.import\\.(custom\\.entries_copied|custom_source_exists)$"
+    },
+    {
+      "id": "trim-notice-utc",
+      "reason": "The trim notice timestamp is written in UTC and labelled as such.",
+      "path_regex": "trim\\.notice_timezone$",
+      "b_regex": "^UTC$"
+    },
+    {
+      "id": "asset-version",
+      "reason": "Plugin version bump changes the ?ver= asset query string (cache busting).",
+      "path_regex": "asset_version$"
+    },
+    {
+      "id": "admin-ajax-nonces",
+      "reason": "Admin AJAX uses per-action nonces (dlmVars.nonces) and the non-UTC status value is gone.",
+      "path_regex": "dlmvars_keys\\.\\d+$"
+    },
+    {
+      "id": "non-utc-toggle-removed",
+      "reason": "All timezones are always parsed; the non-UTC toggle is removed from the UI.",
+      "path_regex": "elements\\.process-non-utc-timezones-checkbox$",
+      "a_regex": "^true$",
+      "b_regex": "^false$"
+    },
+    {
+      "id": "display-path-relative",
+      "reason": "The log location and the wp-config.php location are shown relative to the WordPress root, not as full server paths.",
+      "path_regex": "(location_shows_full_server_path|location_text|wpconfig_status)$"
+    },
+    {
+      "id": "source-link-hardening",
+      "reason": "Error-source links get rel=noopener noreferrer and encoded query values.",
+      "path_regex": "(source_link_kinds\\.[a-z-]+\\.noopener|source_link_samples\\.[a-z-]+|^r04-links:data\\.rel_noopener)$"
+    },
+    {
+      "id": "fixed-in-2.6",
+      "reason": "A check that 2.5.4 failed passes in 2.6.0 (an improvement, never a regression). Each one is listed in the report.",
+      "path_regex": ":check\\.",
+      "a_regex": "^FAIL$",
+      "b_regex": "^pass$"
+    },
+    {
+      "id": "b-only-check-passes",
+      "reason": "A check that only the 2.6.0 run records (for example a comparison against the 2.5.4 figure), and it passes.",
+      "path_regex": ":check\\.",
+      "a_regex": "^<absent>$",
+      "b_regex": "^pass$"
+    },
+    {
+      "id": "parser-summary-via-r03-diff",
+      "reason": "Parser entry/type totals change because of the parser differences below; each entry is compared and classified by r03-parser step diff, whose checks must pass.",
+      "path_regex": "^r03-parser-parse:data\\.sources\\."
+    },
+    {
+      "id": "colon-line-links",
+      "reason": "'file.php:N' locations (PHP 8 stack frames) get a working plugin-editor link; 2.5.4 built a broken one.",
+      "path_regex": "^r04-links:data\\.plugin_editor_colon_line_link_works$",
+      "a_regex": "^false$",
+      "b_regex": "^true$"
+    },
+    {
+      "id": "js-log-strips-query",
+      "reason": "JavaScript error entries record the page URL without its query string (no tokens or personal data in the log).",
+      "path_regex": "^r09-js-logging:data\\.anon_entry_keeps_query_string$",
+      "a_regex": "^true$",
+      "b_regex": "^false$"
+    },
+    {
+      "id": "toggle-no-reparse",
+      "reason": "Settings toggles no longer re-parse the whole log in the AJAX response, so the toast appears at once (2.5.4: >3 s on the 36 MB log).",
+      "path_regex": "^r10-file-editor:data\\.toast_seen_after_3s$",
+      "b_regex": "^true"
+    },
+    {
+      "id": "harness-notes",
+      "reason": "Free-text notes on how a value was measured, not plugin behaviour (the 2.5.4 r10 value was read before the page finished loading; both versions share the same fadeIn code).",
+      "path_regex": "^(r01-r02-main-page:data\\.probe_js|r10-file-editor:data\\.section_visible_after_reload)$"
+    },
+    {
+      "id": "type-filter-multi-select",
+      "reason": "The error type filter became a checkbox list, so several types (e.g. PHP Notice + PHP Deprecated) can be hidden at once. 2.5.4 could show only one type or all; this check has no 2.5.4 counterpart.",
+      "path_regex": "^r01-r02-main-page:check\\.Type filter hides Notice \\+ Deprecated and keeps the rest$",
+      "a_regex": "^<absent>$",
+      "b_regex": "^pass$"
+    },
+    {
+      "id": "trim-streamed",
+      "reason": "2.5.4's trim read the whole log into memory and died (out of memory at 512M on a 384 MB cap). 2.6.0 streams the trim; its result has its own checks, which must pass.",
+      "path_regex": "^r14-trim:"
+    },
+    {
+      "id": "options-listing",
+      "reason": "The sorted option list shifts: 2.5.4 deleted its settings on deactivation and kept one JS rate-limit transient per visitor (_transient_dlm_js_log_*); 2.6.0 keeps settings and adds dlm_version. Each setting is compared separately under state.options.",
+      "path_regex": "^r15-lifecycle-(de)?activate:data\\.options_present\\.\\d+$"
+    },
+    {
+      "id": "abandoned-legacy-log",
+      "reason": "2.5.4 activation created a new log file and left the old one in place, still public-readable (0644). 2.6.0 reuses the configured log file.",
+      "path_regex": "^r15-lifecycle-(de)?activate:data\\.state\\.log_dir_files\\.OTHER_LOG\\(legacy-digits\\)$",
+      "a_regex": "^0644$",
+      "b_regex": "^<absent>$"
+    },
+    {
+      "id": "migrated-legacy-log-queued",
+      "reason": "After the rename migration the old log stays (now 0640) until requests that loaded the old wp-config.php have finished, then the scheduled merge appends it to the new log and deletes it.",
+      "path_regex": "^x-state-[a-z-]+:data\\.state\\.log_dir_files\\.OTHER_LOG\\(legacy-digits\\)$",
+      "a_regex": "^<absent>$",
+      "b_regex": "^0640$"
+    },
+    {
+      "id": "restore-race-file",
+      "reason": "Harness artifact, not plugin behaviour: the s01 restore deletes the live 2.6 log while requests that loaded the previous wp-config.php are still running, and PHP recreates that path (0644, under 1 KB). The harness merges it into the live log and deletes it. r19 checks the plugin's own upgrade path leaves no 0644 log.",
+      "path_regex": "^(x-state-state-start|r15-lifecycle-(de)?activate):data\\.state\\.log_dir_files\\.OTHER_LOG\\(random32\\)$",
+      "a_regex": "^<absent>$",
+      "b_regex": "^0644$"
+    },
+    {
+      "id": "performance-timings",
+      "reason": "Timings vary per run. The B checks compare the median TTFB and the real-corpus parse time with 2.5.4 (within 20%).",
+      "path_regex": "^r17-performance:data\\.(timing_ms_[a-z_]+(\\.[a-z0-9.]+)?|parser_real_corpus_seconds|method)$"
+    },
+    {
+      "id": "health-sources",
+      "reason": "r18 scans every log file present; 2.5.4 left an extra log behind (see abandoned-legacy-log). Both runs found zero DLM PHP errors (compared separately).",
+      "path_regex": "^r18-health:data\\.sources_scanned$"
+    },
+    {
+      "id": "pcp-totals",
+      "reason": "Fewer Plugin Check findings in total; each code is compared separately below.",
+      "path_regex": "^r18-plugin-check:data\\.(total|errors)$"
+    },
+    {
+      "id": "pcp-fixed",
+      "reason": "Plugin Check codes 2.5.4 had and 2.6.0 no longer has: date(), mkdir, rand, unlink, missing translator comments, missing direct-access guard, unvalidated or unslashed input.",
+      "path_regex": "^r18-plugin-check:data\\.codes\\.",
+      "b_regex": "^<absent>$"
+    },
+    {
+      "id": "pcp-fewer-print-r",
+      "reason": "One fewer error_log(print_r()) call (2 -> 1).",
+      "path_regex": "^r18-plugin-check:data\\.codes\\.W:WordPress\\.PHP\\.DevelopmentFunctions\\.error_log_print_r$",
+      "a_regex": "^2$",
+      "b_regex": "^1$"
+    },
+    {
+      "id": "pcp-direct-filesystem",
+      "reason": "Direct file calls added on purpose: streamed trim, import and stray-log merge (fopen/fclose; WP_Filesystem cannot stream), atomic replace (rename), 0640 log permissions (chmod) and writability checks before editing wp-config.php.",
+      "path_regex": "^r18-plugin-check:data\\.codes\\.E:WordPress\\.WP\\.AlternativeFunctions\\.(file_system_operations_(fopen|fclose|chmod|is_writable)|rename_rename)$"
+    },
+    {
+      "id": "pcp-stable-tag-rc",
+      "reason": "The release candidate's Version (2.6.0-rc.1) differs from readme.txt's Stable tag (2.5.4). Both are set to 2.6.0 at release.",
+      "path_regex": "^r18-plugin-check:data\\.codes\\.E:stable_tag_mismatch$",
+      "a_regex": "^<absent>$",
+      "b_regex": "^1$"
+    }
+  ],
+  "parser": [
+    {
+      "id": "fatal-message-kept",
+      "reason": "2.5.4 cut a fatal message at its first ' in /path' (here 'called in … on line 324 and defined'), so the message lost its end. 2.6.0 keeps the whole message and takes the location from 'thrown in'.",
+      "sources": "^fixture-02-",
+      "type": "PHP Fatal",
+      "text_regex": "^Uncaught TypeError: dlmr_fake\\(\\)"
+    },
+    {
+      "id": "dump-kept-whole",
+      "reason": "2.5.4 split print_r output at every '[' and removed [WORD] brackets, breaking dumps and bracketed text into fragments. 2.6.0 splits only at line-start timestamps, so the dump and the [WARNING] line stay whole.",
+      "sources": "^fixture-05-",
+      "type": "Other",
+      "text_regex": "(^Array\\n\\(|^\\[0\\] => first|^\\[?WARNING\\]? something UTC\\])"
+    },
+    {
+      "id": "leading-fragment-entry",
+      "reason": "Text before the first timestamp (left by a trim) becomes its own entry instead of being dropped.",
+      "side": "b",
+      "sources": "^fixture-08-",
+      "type": "Other",
+      "text_regex": "^continuation of an entry that was cut off"
+    },
+    {
+      "id": "disk-full-merged-line",
+      "reason": "Lines cut short by a full disk carry the next entry mid-line. 2.6.0 splits only at line-start timestamps (so text inside a message cannot fake an entry), so each cut line and the entry after it form one Database entry; 2.5.4 split them.",
+      "sources": "^real$",
+      "text_regex": "(Disk got full writing 'information_schema|Duplicate column name 'term_order')"
+    },
+    {
+      "id": "disk-full-absorbed-notices",
+      "reason": "Same disk-full lines: the notice that followed each cut line on the same line is part of the merged Database entry, so that notice is counted 3 times less (one per cut line).",
+      "sources": "^real$",
+      "count_text_regex": "^Function _load_textdomain_just_in_time was called",
+      "max_count_delta": 3
+    }
+  ],
+  "parser_normalize": [
+    {
+      "id": "core-file-label",
+      "reason": "2.5.4 labelled every core file /wp-admin/<file> (it replaced both wp-admin and wp-includes with /wp-admin). 2.6.0 shows the real directory. Both sides are rewritten to /<core>/ so the entries must still pair.",
+      "text_regex": "(WordPress core\\nFile: )/wp-(admin|includes)/",
+      "replace": "$1/<core>/"
+    },
+    {
+      "id": "legacy-js-classified",
+      "reason": "[DLM JS] and legacy 'DLM JS' lines are classified as JavaScript in 2.6.0 (2.5.4: Other, with the prefix left in the text).",
+      "side": "a",
+      "type": "Other",
+      "text_regex": "^\\[?DLM JS\\]? ",
+      "replace": "",
+      "set_type": "JavaScript"
+    }
+  ]
+}
