@@ -3,10 +3,10 @@
 Contributors: qriouslad  
 Donate link: https://bowo.io/dotorg-sponsor-dlm  
 Tags: debug, errors, developer  
-Requires at least: 4.6  
+Requires at least: 4.9  
 Tested up to: 7.2  
 Stable tag: 2.5.4  
-Requires PHP: 5.6  
+Requires PHP: 7.0  
 License: GPLv2 or later  
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -73,6 +73,16 @@ _"**Another massive time-saving tool.**"_ ~[Jeff Starr](https://digwp.com/2023/0
 ### Will this work with the managed WordPress hosting I am on?
 
 Maybe. It's been tested with Kinsta and GridPane (with Secure Debug turned off). If you find it's not working with your managed host, please post in the support forum about the issue / error you encounter. I may ask for a test site that I can work with.
+
+### Is the log file protected from direct download?
+
+The log file is stored in `wp-content/uploads/debug-log-manager/` under a long random file name. The folder also gets an `.htaccess` file (Apache) and a `web.config` file (IIS) that block direct web access. nginx ignores those files, so on nginx add a rule like this to your server block:
+
+```
+location ~* /wp-content/uploads/debug-log-manager/ {
+    deny all;
+}
+```
 
 ### How was this plugin built?
 

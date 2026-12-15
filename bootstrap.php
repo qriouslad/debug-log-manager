@@ -1,5 +1,10 @@
 <?php
 
+// If this file is called directly, abort.
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
 // We're using the singleton design pattern
 // https://code.tutsplus.com/articles/design-patterns-in-wordpress-the-singleton-pattern--wp-31621
 // https://carlalexander.ca/singletons-in-wordpress/
@@ -55,24 +60,20 @@ class Debug_Log_Manager {
 
 		// Add action links
 		add_filter( 'plugin_action_links_'.DLM__SLUG.'/'.DLM__SLUG.'.php', [ $this, 'action_links' ] );
+		add_filter( 'network_admin_plugin_action_links_'.DLM__SLUG.'/'.DLM__SLUG.'.php', [ $this, 'action_links' ] );
 
-		if ( is_admin() ) {
+		if ( is_admin() && $this->is_dlm() ) {
 
-			if ( $this->is_dlm() ) {
-
-				// Update footer text
-				add_filter( 'admin_footer_text', [ $this, 'footer_text' ] );
-				
-				// Replace WP version text in footer
-				add_filter( 'update_footer', [ $this, 'footer_version_text' ], 20 );
-
-
-				// Enqueue admin scripts and styles only on the plugin's main page
-				add_action( 'admin_enqueue_scripts', [ $this, 'admin_scripts' ] );
-
-			}
+			// Update footer text
+			add_filter( 'admin_footer_text', [ $this, 'footer_text' ] );
+			
+			// Replace WP version text in footer
+			add_filter( 'update_footer', [ $this, 'footer_version_text' ], 20 );
 
 		}
+
+		// Enqueue admin scripts and styles only on the plugin's main page. The hook suffix and capability are checked in the callback.
+		add_action( 'admin_enqueue_scripts', [ $this, 'admin_scripts' ] );
 
 		// Enqueue admin scripts and styles on plugin editor page
 		if ( 'plugin-editor.php' === $pagenow ) {
@@ -86,15 +87,7 @@ class Debug_Log_Manager {
 
 		// Add admin bar icon if error logging is enabled and admin URL is not the plugin's main page. It will show on on the front end too (when logged-in), as we're also logging JavaScript errors.
 
-        $default_value = array(
-            'status'    => 'disabled',
-            'on'        => date( 'Y-m-d H:i:s' ),
-        );
-
-		$logging_info 	= get_option( 'debug_log_manager', $default_value );
-		$logging_status = $logging_info['status'];
-
-		if ( ( $logging_status == 'enabled' ) && ! $this->is_dlm() ) {
+		if ( DLM\Classes\Debug_Log::is_logging_enabled() && ! $this->is_dlm() ) {
 
 			// https://developer.wordpress.org/reference/hooks/admin_bar_menu/
 			add_action( 'admin_bar_menu', [ $this, 'admin_bar_icon' ], 100 );
@@ -112,7 +105,7 @@ class Debug_Log_Manager {
 		add_action( 'wp_enqueue_scripts', [ $this, 'public_scripts' ] );
 
 		// Schedule log trim cron for existing installs upgraded without re-activation.
-		if ( ! wp_next_scheduled( 'dlm_trim_debug_log' ) ) {
+		if ( self::is_allowed_site() && ! wp_next_scheduled( 'dlm_trim_debug_log' ) ) {
 			wp_schedule_event( time(), 'hourly', 'dlm_trim_debug_log' );
 		}
 
@@ -122,6 +115,10 @@ class Debug_Log_Manager {
 		// Register ajax calls
 		$this->debug_log = new DLM\Classes\Debug_Log;
 		$this->wp_config = new DLM\Classes\WP_Config_Transformer;
+
+		// Protect the log directory and migrate the log file once per plugin version.
+		add_action( 'init', [ $this->debug_log, 'maybe_upgrade' ] );
+
 		add_action( 'wp_ajax_toggle_debugging', [ $this->debug_log, 'toggle_debugging' ] );
 		add_action( 'wp_ajax_toggle_autorefresh', [ $this->debug_log, 'toggle_autorefresh' ] );
 		add_action( 'wp_ajax_get_latest_entries', [ $this->debug_log, 'get_latest_entries' ] );
@@ -136,19 +133,78 @@ class Debug_Log_Manager {
 	}
 
 	/**
+	 * Capability required to manage Debug Log Manager.
+	 *
+	 * On Multisite, wp-config.php and the log are shared by the whole network,
+	 * so only Super Admins may manage them.
+	 *
+	 * @since 2.6.0
+	 * @return string
+	 */
+	public static function get_required_capability() {
+
+		return is_multisite() ? 'manage_network_options' : 'manage_options';
+
+	}
+
+	/**
+	 * Whether Debug Log Manager can be managed from the current site. On
+	 * Multisite this is the main site only.
+	 *
+	 * @since 2.6.0
+	 * @return bool
+	 */
+	public static function is_allowed_site() {
+
+		return ( ! is_multisite() || is_main_site() );
+
+	}
+
+	/**
+	 * Whether the current user can manage Debug Log Manager on this site.
+	 *
+	 * @since 2.6.0
+	 * @return bool
+	 */
+	public static function current_user_can_manage() {
+
+		return ( self::is_allowed_site() && current_user_can( self::get_required_capability() ) );
+
+	}
+
+	/**
+	 * URL of the plugin's main page (on the main site on Multisite).
+	 *
+	 * @since 2.6.0
+	 * @return string
+	 */
+	public static function get_page_url() {
+
+		if ( is_multisite() ) {
+			return get_admin_url( get_main_site_id(), 'tools.php?page=' . DLM__SLUG );
+		}
+
+		return admin_url( 'tools.php?page=' . DLM__SLUG );
+
+	}
+
+	/**
 	 * Check if current screen is this plugin's main page
 	 *
 	 * @since 1.0.0
 	 */
 	public function is_dlm() {
 
-		$request_uri = sanitize_text_field( $_SERVER['REQUEST_URI'] ); // e.g. /wp-admin/index.php?page=page-slug
+		global $pagenow;
 
-		if ( strpos( $request_uri, 'tools.php?page=' . DLM__SLUG ) !== false ) {
-			return true; // Yes, this is the plugin's main page
-		} else {
-			return false; // Nope, this is NOT the plugin's page
-		}
+		// Match the exact screen. A substring match on REQUEST_URI could be
+		// triggered from any admin page, e.g. profile.php?tools.php?page=...
+		return ( is_admin()
+			&& isset( $pagenow )
+			&& 'tools.php' === $pagenow
+			&& isset( $_GET['page'] ) // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only screen check.
+			&& DLM__SLUG === sanitize_key( wp_unslash( $_GET['page'] ) ) // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		);
 
 	}
 
@@ -159,11 +215,15 @@ class Debug_Log_Manager {
 	 */
 	public function register_admin_menu() {
 
+		if ( ! self::is_allowed_site() ) {
+			return;
+		}
+
 		add_submenu_page(
 			'tools.php',
 			__( 'Debug Log Manager', 'debug-log-manager' ),
 			__( 'Debug Log Manager', 'debug-log-manager' ),
-			'manage_options',
+			self::get_required_capability(),
 			'debug-log-manager',
 			[ $this, 'create_main_page' ]
 		);
@@ -177,7 +237,11 @@ class Debug_Log_Manager {
 	 */
 	public function action_links( $links ) {
 
-		$settings_link = '<a href="tools.php?page='.DLM__SLUG.'">' . esc_html__( 'View Debug Log', 'debug-log-manager' ) . '</a>';
+		if ( ! current_user_can( self::get_required_capability() ) ) {
+			return $links;
+		}
+
+		$settings_link = '<a href="' . esc_url( self::get_page_url() ) . '">' . esc_html__( 'View Debug Log', 'debug-log-manager' ) . '</a>';
 
 		array_unshift($links, $settings_link); 
 
@@ -192,7 +256,7 @@ class Debug_Log_Manager {
 	 */
 	public function footer_text() {
 		?>
-			<a href="https://bowo.io/dotorg-dlm" target="_blank"><?php esc_html_e( 'Debug Log Manager', 'debug-log-manager' ); ?></a> is on <a href="https://bowo.io/github-dlm" target="_blank">github</a>
+			<a href="https://bowo.io/dotorg-dlm" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Debug Log Manager', 'debug-log-manager' ); ?></a> is on <a href="https://bowo.io/github-dlm" target="_blank" rel="noopener noreferrer">github</a>
 		<?php
 	}
 	
@@ -202,7 +266,7 @@ class Debug_Log_Manager {
 	 * @since 2.1.4
 	 */
 	public function footer_version_text() {
-        return 'Also by Bowo &#8594; <a href="https://bowo.io/wpn-dlm" target="_blank">WordPress Newsboard</a>: The latest from 100+ sources';		
+        return 'Also by Bowo &#8594; <a href="https://bowo.io/wpn-dlm" target="_blank" rel="noopener noreferrer">WordPress Newsboard</a>: The latest from 100+ sources';		
 	}
 
 	/**
@@ -212,10 +276,8 @@ class Debug_Log_Manager {
 	 */
 	public function admin_bar_icon( WP_Admin_Bar $wp_admin_bar ) {
 
-		$current_user = wp_get_current_user();
-		$current_user_roles = array_values( $current_user->roles ); // indexed array
-
-		if ( in_array( 'administrator', $current_user_roles ) ) {
+		// On Multisite subsites, Super Admins get a link to the main site.
+		if ( current_user_can( self::get_required_capability() ) ) {
 
 			// https://developer.wordpress.org/reference/classes/wp_admin_bar/add_menu/
 			// https://developer.wordpress.org/reference/classes/wp_admin_bar/add_node/ for more examples
@@ -224,7 +286,7 @@ class Debug_Log_Manager {
 				'parent'	=> 'top-secondary',
 				'group'		=> null,
 				'title'		=> '<span class="dashicons dashicons-warning"></span>',
-				'href'		=> admin_url( 'tools.php?page=' . DLM__SLUG ),
+				'href'		=> self::get_page_url(),
 				'meta'		=> array(
 					'class'		=> 'dlm-admin-bar-icon',
 					'title'		=> esc_attr__( 'Error logging is enabled. Click to access the Debug Log Manager.', 'debug-log-manager' )
@@ -242,21 +304,31 @@ class Debug_Log_Manager {
 	 */
 	public function create_main_page() {
 
-		$log_file_path 		= get_option( 'debug_log_manager_file_path' );
-		$log_file_shortpath = str_replace( sanitize_text_field( $_SERVER['DOCUMENT_ROOT'] ), "", $log_file_path );
-		$file_size 			= size_format( (int) filesize( $log_file_path ) );
+		if ( ! self::current_user_can_manage() ) {
+			wp_die( esc_html__( 'Sorry, you are not allowed to access this page.', 'debug-log-manager' ), 403 );
+		}
+
+		$log_file_path = DLM\Classes\Debug_Log::get_log_file_path();
+
+		if ( false !== $log_file_path ) {
+			$log_file_shortpath = DLM\Classes\Debug_Log::get_display_path( $log_file_path );
+			$file_size          = size_format( is_file( $log_file_path ) ? (int) filesize( $log_file_path ) : 0 );
+		} else {
+			$log_file_shortpath = __( 'not created yet', 'debug-log-manager' );
+			$file_size          = size_format( 0 );
+		}
 
 		?>
 
 		<div class="wrap dlm-main-page">
 			<div id="dlm-header" class="dlm-header">
 				<div class="dlm-header-left">
-					<h1 class="dlm-heading"><?php esc_html_e( 'Debug Log Manager', 'debug-log-manager' ); ?> <small><?php esc_html_e( 'by', 'debug-log-manager' ); ?> <a href="https://bowo.io/bowoio-dlm" target="_blank">Bowo</a></small></h1>
+					<h1 class="dlm-heading"><?php esc_html_e( 'Debug Log Manager', 'debug-log-manager' ); ?> <small><?php esc_html_e( 'by', 'debug-log-manager' ); ?> <a href="https://bowo.io/bowoio-dlm" target="_blank" rel="noopener noreferrer">Bowo</a></small></h1>
 				</div>
 				<div class="dlm-header-right">
-					<a href="https://bowo.io/review-dlm" target="_blank" class="dlm-header-action"><span>★</span> <?php esc_html_e( 'Review', 'debug-log-manager' ); ?></a>
-					<a href="https://bowo.io/feedback-dlm" target="_blank" class="dlm-header-action">✚ <?php esc_html_e( 'Feedback', 'debug-log-manager' ); ?></a>
-					<a href="https://bowo.io/sponsor-dlm" target="_blank" class="button button-primary plugin-sponsor">&#10084; <?php esc_html_e( 'Sponsor', 'debug-log-manager' ); ?></a>
+					<a href="https://bowo.io/review-dlm" target="_blank" rel="noopener noreferrer" class="dlm-header-action"><span>★</span> <?php esc_html_e( 'Review', 'debug-log-manager' ); ?></a>
+					<a href="https://bowo.io/feedback-dlm" target="_blank" rel="noopener noreferrer" class="dlm-header-action">✚ <?php esc_html_e( 'Feedback', 'debug-log-manager' ); ?></a>
+					<a href="https://bowo.io/sponsor-dlm" target="_blank" rel="noopener noreferrer" class="button button-primary plugin-sponsor">&#10084; <?php esc_html_e( 'Sponsor', 'debug-log-manager' ); ?></a>
 				</div>
 			</div>
 			<div class="dlm-body">
@@ -304,14 +376,6 @@ class Debug_Log_Manager {
 						</div>
 						<div class="dlm-extra-setting-label">
 							<?php echo esc_html__( 'Do not modify SCRIPT_DEBUG value in wp-config.php', 'debug-log-manager' ); ?>
-						</div>						
-					</div>
-					<div class="dlm-extra-setting">
-						<div class="dlm-process-non-utc-timezones-status-toggle">
-							<input type="checkbox" id="process-non-utc-timezones-checkbox" class="inset-3 process-non-utc-timezones-checkbox"><label for="process-non-utc-timezones-checkbox" class="green process-non-utc-timezones-switcher"></label>
-						</div>
-						<div class="dlm-extra-setting-label">
-							<?php echo esc_html__( 'Do not process entries with non-UTC timezones, which can be resource-intensive when log file size is significantly large.', 'debug-log-manager' ); ?>
 						</div>						
 					</div>
 				</div>
@@ -368,10 +432,7 @@ class Debug_Log_Manager {
 	 */
 	public function add_dashboard_widget() {
 
-		$user = wp_get_current_user(); 
-		$roles = array_values( $user->roles );
-
-		if ( in_array( 'administrator', $roles ) ) {
+		if ( self::current_user_can_manage() ) {
 			wp_add_dashboard_widget(
 				'debug_log_manager_widget', // widget ID
 				__( 'Debug Log | Latest Errors', 'debug-log-manager' ), // widget title
@@ -398,40 +459,30 @@ class Debug_Log_Manager {
 	 *
 	 * @since 1.0.0
 	 */
-	public function admin_scripts() {
+	public function admin_scripts( $hook_suffix = '' ) {
+
+		if ( 'tools_page_' . DLM__SLUG !== $hook_suffix || ! self::current_user_can_manage() ) {
+			return;
+		}
 
 		wp_enqueue_style( 'dlm-admin', DLM__URL . 'assets/css/admin.css', array(), DLM__VERSION );
 		wp_enqueue_style( 'dlm-datatables', DLM__URL . 'assets/css/datatables.min.css', array(), DLM__VERSION );
 		wp_enqueue_style( 'dlm-toast', DLM__URL . 'assets/css/jquery.toast.min.css', array(), DLM__VERSION );
-		wp_enqueue_script( 'dlm-app', DLM__URL . 'assets/js/admin.js', array(), DLM__VERSION, false );
 		wp_enqueue_script( 'dlm-jsticky', DLM__URL . 'assets/js/jquery.jsticky.mod.min.js', array( 'jquery' ), DLM__VERSION, false );
 		wp_enqueue_script( 'dlm-datatables', DLM__URL . 'assets/js/datatables.min.js', array( 'jquery' ), DLM__VERSION, false );
 		wp_enqueue_script( 'dlm-toast', DLM__URL . 'assets/js/jquery.toast.min.js', array( 'jquery' ), DLM__VERSION, false );
+		wp_enqueue_script( 'dlm-app', DLM__URL . 'assets/js/admin.js', array( 'jquery', 'dlm-jsticky', 'dlm-datatables', 'dlm-toast' ), DLM__VERSION, false );
 
 		// Pass on data from PHP to JS
 
-        $default_value = array(
-            'status'    => 'disabled',
-            'on'        => date( 'Y-m-d H:i:s' ),
-        );
-
-		$log_info = get_option( 'debug_log_manager', $default_value );
+		$log_info = DLM\Classes\Debug_Log::get_logging_info();
 		$log_status = $log_info['status']; // WP_DEBUG log status: enabled / disabled
 
-		if ( false !== get_option( 'debug_log_manager_autorefresh' ) ) {
-			$autorefresh_status = get_option( 'debug_log_manager_autorefresh' );
-		} else {
-			$autorefresh_status = 'disabled';
-	        update_option( 'debug_log_manager_autorefresh', $autorefresh_status, false );
-		}
-
+		$autorefresh_status = get_option( 'debug_log_manager_autorefresh', 'disabled' );
 		$js_error_logging_status = get_option( 'debug_log_manager_js_error_logging', 'enabled' );
 		$modify_script_debug_status = get_option( 'debug_log_manager_modify_script_debug', 'enabled' );
-		$process_non_utc_timezones_status = get_option( 'debug_log_manager_process_non_utc_timezones', 'enabled' );
 		
 		$title_of_column_to_filter = __( 'Type', 'debug-log-manager' );
-		
-		$nonce = wp_create_nonce( 'dlm-app' . get_current_user_id() );
 
 		wp_localize_script( 
 			'dlm-app', 
@@ -441,21 +492,33 @@ class Debug_Log_Manager {
 				'autorefreshStatus'				=> $autorefresh_status,
 				'jsErrorLoggingStatus'			=> $js_error_logging_status,
 				'modifyScriptDebugStatus'		=> $modify_script_debug_status,
-				'processNonUtcTimezonesStatus'	=> $process_non_utc_timezones_status,
 				'titleOfColumnToFilter'			=> $title_of_column_to_filter,
-				'nonce'				=> $nonce,
+				// One nonce per action.
+				'nonces'			=> array(
+					'toggleDebugging'				=> wp_create_nonce( 'dlm_toggle_debugging' ),
+					'toggleAutorefresh'				=> wp_create_nonce( 'dlm_toggle_autorefresh' ),
+					'getLatestEntries'				=> wp_create_nonce( 'dlm_get_latest_entries' ),
+					'clearLog'						=> wp_create_nonce( 'dlm_clear_log' ),
+					'disableWpFileEditor'			=> wp_create_nonce( 'dlm_disable_wp_file_editor' ),
+					'toggleJsErrorLogging'			=> wp_create_nonce( 'dlm_toggle_js_error_logging' ),
+					'toggleScriptDebugMod'			=> wp_create_nonce( 'dlm_toggle_script_debug_mod' ),
+					'toggleProcessNonUtcTimezones'	=> wp_create_nonce( 'dlm_toggle_process_non_utc_timezones' ),
+				),
 				'jsErrorLogging'	=> array(
 					'status'	=> '',
 					'url'		=> admin_url( 'admin-ajax.php' ),
 					'nonce'		=> wp_create_nonce( DLM__SLUG ),
 					'action'	=> 'log_js_errors',
+					'maxReports'	=> DLM\Classes\Debug_Log::JS_LOG_MAX_REPORTS_PER_PAGE,
 				),
+				// jquery.toast renders text as HTML, so escape it here.
 				'toastMessage'		=> array(
-					'toggleDebugSuccess'	=> __( 'Error logging has been enabled and the latest entries have been loaded.', 'debug-log-manager' ),
-					'copySuccess'			=> __( 'Entries have been copied from an existing debug.log file.', 'debug-log-manager' ),
-					'logFileCleared'		=> __( 'Log file has been cleared.', 'debug-log-manager' ),
-					'editoDisabled'			=> __( 'WordPress plugin/theme editor has been disabled. ', 'debug-log-manager' ),
-					'paginationActive'		=> __( 'Pagination is active. Auto-refresh has been disabled.', 'debug-log-manager' ),
+					'toggleDebugSuccess'	=> esc_html__( 'Error logging has been enabled and the latest entries have been loaded.', 'debug-log-manager' ),
+					'copySuccess'			=> esc_html__( 'Entries have been copied from an existing debug.log file.', 'debug-log-manager' ),
+					'logFileCleared'		=> esc_html__( 'Log file has been cleared.', 'debug-log-manager' ),
+					'editoDisabled'			=> esc_html__( 'WordPress plugin/theme editor has been disabled. ', 'debug-log-manager' ),
+					'paginationActive'		=> esc_html__( 'Pagination is active. Auto-refresh has been disabled.', 'debug-log-manager' ),
+					'requestFailed'			=> esc_html__( 'The request failed. Please reload the page and try again.', 'debug-log-manager' ),
 				),
 				'dataTable'			=> array(
 					'emptyTable'	=> __( 'No data available in table', 'debug-log-manager' ),
@@ -484,6 +547,10 @@ class Debug_Log_Manager {
 	 */
 	public function plugin_editor_scripts() {
 
+		if ( ! current_user_can( 'edit_plugins' ) ) {
+			return;
+		}
+
 		wp_enqueue_style( 'dlm-plugin-theme-editor', DLM__URL . 'assets/css/plugin-theme-editor.css', array(), DLM__VERSION );
 		wp_enqueue_script( 'dlm-plugin-editor', DLM__URL . 'assets/js/plugin-editor.js', array( 'jquery', 'wp-theme-plugin-editor' ), DLM__VERSION, false );
 
@@ -495,6 +562,10 @@ class Debug_Log_Manager {
 	 * @since 2.0.0
 	 */
 	public function theme_editor_scripts() {
+
+		if ( ! current_user_can( 'edit_themes' ) ) {
+			return;
+		}
 
 		wp_enqueue_style( 'dlm-plugin-theme-editor', DLM__URL . 'assets/css/plugin-theme-editor.css', array(), DLM__VERSION );
 		wp_enqueue_script( 'dlm-theme-editor', DLM__URL . 'assets/js/theme-editor.js', array( 'jquery', 'wp-theme-plugin-editor' ), DLM__VERSION, false );
@@ -543,29 +614,24 @@ class Debug_Log_Manager {
 	 * @since 1.4.0
 	 */
 	public function public_scripts() {
-        $log_info_default_value = array(
-            'status'    => 'disabled',
-            'on'        => date( 'Y-m-d H:i:s' ),
-        );
 
-		$log_info = get_option( 'debug_log_manager', $log_info_default_value );
-		$log_status = $log_info['status']; // WP_DEBUG log status: enabled / disabled
+		// On Multisite, the main site's settings apply to the whole network.
+		$js_error_logging_status = DLM\Classes\Debug_Log::get_dlm_option( 'debug_log_manager_js_error_logging', 'enabled' ); // enabled | disabled
 
-		$js_error_logging_status = get_option( 'debug_log_manager_js_error_logging', 'enabled' ); // enabled | disabled
-
-		if ( 'enabled' == $log_status && 'enabled' == $js_error_logging_status ) {
+		if ( DLM\Classes\Debug_Log::is_logging_enabled() && 'enabled' === $js_error_logging_status ) {
 			wp_enqueue_script( 'dlm-public', DLM__URL . 'assets/js/public.js', array( 'jquery' ), DLM__VERSION, false );		
 
 			wp_localize_script( 
 				'dlm-public', 
 				'dlmVars', 
 				array(
-					'logStatus'			=> $log_status,
+					'logStatus'			=> 'enabled',
 					'jsErrorLogging'	=> array(
 						'status'	=> '',
 						'url'		=> admin_url( 'admin-ajax.php' ),
 						'nonce'		=> wp_create_nonce( DLM__SLUG ),
 						'action'	=> 'log_js_errors',
+						'maxReports'	=> DLM\Classes\Debug_Log::JS_LOG_MAX_REPORTS_PER_PAGE,
 					),
 				) 
 			);			

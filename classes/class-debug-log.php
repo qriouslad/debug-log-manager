@@ -2,6 +2,11 @@
 
 namespace DLM\Classes;
 
+// If this file is called directly, abort.
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
 /**
  * Class related to the debug log file and entries
  *
@@ -17,11 +22,32 @@ class Debug_Log {
 	const JS_LOG_PREFIX = '[DLM JS] ';
 
 	/**
-	 * Max JS error log requests per rate-limit window.
+	 * Log prefix used by versions before 2.5.1 for JavaScript errors.
+	 *
+	 * @since 2.6.0
+	 */
+	const LEGACY_JS_LOG_PREFIX = 'JavaScript Error: ';
+
+	/**
+	 * Max JS error log requests per client per rate-limit window.
 	 *
 	 * @since 2.5.1
 	 */
 	const JS_LOG_RATE_LIMIT = 30;
+
+	/**
+	 * Max JS error log requests per site per rate-limit window, across all clients.
+	 *
+	 * @since 2.6.0
+	 */
+	const JS_LOG_GLOBAL_RATE_LIMIT = 300;
+
+	/**
+	 * Max distinct clients tracked per rate-limit window.
+	 *
+	 * @since 2.6.0
+	 */
+	const JS_LOG_RATE_MAX_CLIENTS = 1000;
 
 	/**
 	 * JS error log rate-limit window in seconds.
@@ -30,8 +56,66 @@ class Debug_Log {
 	 */
 	const JS_LOG_RATE_WINDOW = 60;
 
+	/**
+	 * Option that holds the JS error log rate-limit state.
+	 *
+	 * @since 2.6.0
+	 */
+	const JS_LOG_RATE_OPTION = 'dlm_js_log_rate';
+
+	/**
+	 * Max accepted request body size for JS error logging, in bytes.
+	 *
+	 * @since 2.6.0
+	 */
+	const JS_LOG_MAX_BODY_BYTES = 16384;
+
+	/**
+	 * Max reports the browser sends per page load.
+	 *
+	 * @since 2.6.0
+	 */
+	const JS_LOG_MAX_REPORTS_PER_PAGE = 10;
+
+	/**
+	 * Regex (without delimiters) for the timestamp PHP writes at the start of
+	 * each error_log() line, e.g. [15-Dec-2026 10:00:00 UTC] or
+	 * [15-Dec-2026 10:00:00 America/New_York]. Group 1 is the timestamp.
+	 *
+	 * @since 2.6.0
+	 */
+	const TIMESTAMP_REGEX = '\[(\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}:\d{2} [^\]\r\n]+)\]';
+
+	/**
+	 * Name of the directory, inside the uploads directory, that holds the log file.
+	 *
+	 * @since 2.6.0
+	 */
+	const LOG_DIRECTORY_NAME = 'debug-log-manager';
+
+	/**
+	 * Option used as a lock while the upgrade routine runs.
+	 *
+	 * @since 2.6.0
+	 */
+	const UPGRADE_LOCK_OPTION = 'dlm_upgrade_lock';
+
 	// The wp_config object
 	private $wp_config;
+
+	/**
+	 * Cached log directory path for this request.
+	 *
+	 * @var string|false|null
+	 */
+	private static $log_directory = null;
+
+	/**
+	 * Per-request lookups used while parsing log entries.
+	 *
+	 * @var array
+	 */
+	private $parse_context = array();
 
 	/**
 	 * Class constructor
@@ -42,6 +126,747 @@ class Debug_Log {
 
 	}
 
+	/* ----------------------------------------------------------------------
+	 * Options and Multisite
+	 * ------------------------------------------------------------------- */
+
+	/**
+	 * Get a DLM option. On Multisite, DLM settings live on the main site.
+	 *
+	 * @since 2.6.0
+	 * @param string $name    Option name.
+	 * @param mixed  $default Default value.
+	 * @return mixed
+	 */
+	public static function get_dlm_option( $name, $default = false ) {
+
+		if ( is_multisite() && ! is_main_site() ) {
+			return get_blog_option( get_main_site_id(), $name, $default );
+		}
+
+		return get_option( $name, $default );
+
+	}
+
+	/**
+	 * Get the error logging status option, with defaults.
+	 *
+	 * @since 2.6.0
+	 * @return array With status and on keys.
+	 */
+	public static function get_logging_info() {
+
+		$default_value = array(
+			'status' => 'disabled',
+			'on'     => gmdate( 'Y-m-d H:i:s' ),
+		);
+
+		$log_info = self::get_dlm_option( 'debug_log_manager', $default_value );
+
+		if ( ! is_array( $log_info ) || ! isset( $log_info['status'] ) ) {
+			return $default_value;
+		}
+
+		if ( ! isset( $log_info['on'] ) ) {
+			$log_info['on'] = $default_value['on'];
+		}
+
+		return $log_info;
+
+	}
+
+	/**
+	 * Whether error logging is enabled.
+	 *
+	 * @since 2.6.0
+	 * @return bool
+	 */
+	public static function is_logging_enabled() {
+
+		$log_info = self::get_logging_info();
+
+		return ( 'enabled' === $log_info['status'] );
+
+	}
+
+	/* ----------------------------------------------------------------------
+	 * Log file location and protection
+	 * ------------------------------------------------------------------- */
+
+	/**
+	 * Get the directory that holds the log file. On Multisite this is always
+	 * in the main site's uploads directory, because WP_DEBUG_LOG is network-wide.
+	 *
+	 * @since 2.6.0
+	 * @return string|false Normalized path without a trailing slash.
+	 */
+	public static function get_log_directory() {
+
+		if ( null !== self::$log_directory ) {
+			return self::$log_directory;
+		}
+
+		$switched = false;
+
+		if ( is_multisite() && ! is_main_site() ) {
+			switch_to_blog( get_main_site_id() );
+			$switched = true;
+		}
+
+		$upload_dir = wp_upload_dir( null, false );
+
+		if ( $switched ) {
+			restore_current_blog();
+		}
+
+		if ( empty( $upload_dir['basedir'] ) ) {
+			self::$log_directory = false;
+		} else {
+			self::$log_directory = wp_normalize_path( trailingslashit( $upload_dir['basedir'] ) . self::LOG_DIRECTORY_NAME );
+		}
+
+		return self::$log_directory;
+
+	}
+
+	/**
+	 * Create the log directory and the files that block direct web access to it.
+	 *
+	 * @since 2.6.0
+	 * @return bool
+	 */
+	public static function ensure_log_directory_protected() {
+
+		$dir = self::get_log_directory();
+
+		if ( false === $dir || ! wp_mkdir_p( $dir ) ) {
+			return false;
+		}
+
+		$files = array(
+			'index.php'  => "<?php\n// Silence is golden.\n",
+			'.htaccess'  => "# Deny direct access to Debug Log Manager log files.\n"
+				. "<IfModule mod_authz_core.c>\n"
+				. "\tRequire all denied\n"
+				. "</IfModule>\n"
+				. "<IfModule !mod_authz_core.c>\n"
+				. "\tOrder deny,allow\n"
+				. "\tDeny from all\n"
+				. "</IfModule>\n",
+			'web.config' => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+				. "<configuration>\n"
+				. "\t<system.webServer>\n"
+				. "\t\t<security>\n"
+				. "\t\t\t<requestFiltering>\n"
+				. "\t\t\t\t<fileExtensions allowUnlisted=\"true\">\n"
+				. "\t\t\t\t\t<add fileExtension=\".log\" allowed=\"false\" />\n"
+				. "\t\t\t\t\t<add fileExtension=\".tmp\" allowed=\"false\" />\n"
+				. "\t\t\t\t</fileExtensions>\n"
+				. "\t\t\t</requestFiltering>\n"
+				. "\t\t</security>\n"
+				. "\t</system.webServer>\n"
+				. "</configuration>\n",
+		);
+
+		$ok = true;
+
+		foreach ( $files as $file_name => $content ) {
+			$file_path = $dir . '/' . $file_name;
+
+			if ( ! file_exists( $file_path ) && false === file_put_contents( $file_path, $content, LOCK_EX ) ) {
+				$ok = false;
+			}
+		}
+
+		return $ok;
+
+	}
+
+	/**
+	 * Generate a random hex token.
+	 *
+	 * @since 2.6.0
+	 * @return string 32 characters.
+	 */
+	public static function generate_random_token() {
+
+		try {
+			return bin2hex( random_bytes( 16 ) );
+		} catch ( \Exception $e ) {
+			return wp_generate_password( 32, false, false );
+		}
+
+	}
+
+	/**
+	 * Generate a new log file path with an unguessable name.
+	 *
+	 * @since 2.6.0
+	 * @return string|false
+	 */
+	public static function generate_log_file_path() {
+
+		$dir = self::get_log_directory();
+
+		if ( false === $dir ) {
+			return false;
+		}
+
+		$home_url = is_multisite() ? get_home_url( get_main_site_id() ) : home_url();
+		$host     = wp_parse_url( $home_url, PHP_URL_HOST );
+		$prefix   = is_string( $host ) ? preg_replace( '/[^a-zA-Z0-9]/', '', $host ) : '';
+
+		if ( ! is_string( $prefix ) || '' === $prefix ) {
+			$prefix = 'site';
+		}
+
+		return $dir . '/' . $prefix . '_' . self::generate_random_token() . '_debug.log';
+
+	}
+
+	/**
+	 * Whether a log file name lacks the 32-character random token used since 2.6.0.
+	 *
+	 * @since 2.6.0
+	 * @param string $path Log file path.
+	 * @return bool
+	 */
+	public static function is_legacy_log_file_name( $path ) {
+
+		return ! preg_match( '/_[A-Za-z0-9]{32}_debug\.log$/', basename( (string) $path ) );
+
+	}
+
+	/**
+	 * Whether a path is a .log file directly inside the log directory.
+	 *
+	 * The file itself does not have to exist yet. Its directory must.
+	 *
+	 * @since 2.6.0
+	 * @param mixed $path Path to check.
+	 * @return bool
+	 */
+	public static function is_valid_log_file_path( $path ) {
+
+		if ( ! is_string( $path ) || '' === $path || false !== strpos( $path, "\0" ) ) {
+			return false;
+		}
+
+		$normalized = wp_normalize_path( $path );
+
+		if ( preg_match( '#(^|/)\.\.(/|$)#', $normalized ) ) {
+			return false;
+		}
+
+		if ( '.log' !== strtolower( substr( $normalized, -4 ) ) ) {
+			return false;
+		}
+
+		if ( is_link( $path ) || ( file_exists( $path ) && ! is_file( $path ) ) ) {
+			return false;
+		}
+
+		$dir = self::get_log_directory();
+
+		if ( false === $dir ) {
+			return false;
+		}
+
+		$real_dir    = realpath( $dir );
+		$real_parent = realpath( dirname( $path ) );
+
+		if ( false === $real_dir || false === $real_parent ) {
+			return false;
+		}
+
+		return ( wp_normalize_path( $real_parent ) === wp_normalize_path( $real_dir ) );
+
+	}
+
+	/**
+	 * Get the stored log file path if it is valid.
+	 *
+	 * @since 2.6.0
+	 * @return string|false
+	 */
+	public static function get_log_file_path() {
+
+		$path = self::get_dlm_option( 'debug_log_manager_file_path' );
+
+		return self::is_valid_log_file_path( $path ) ? $path : false;
+
+	}
+
+	/**
+	 * Create an empty log file if it does not exist yet.
+	 *
+	 * @since 2.6.0
+	 * @param string $path Log file path.
+	 * @return bool True if the path is a regular file afterwards.
+	 */
+	public static function create_log_file( $path ) {
+
+		if ( ! self::is_valid_log_file_path( $path ) ) {
+			return false;
+		}
+
+		if ( ! file_exists( $path ) ) {
+			if ( false === file_put_contents( $path, '', LOCK_EX ) ) {
+				return false;
+			}
+
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- permissions are best effort.
+			@chmod( $path, 0640 );
+		}
+
+		return ( is_file( $path ) && ! is_link( $path ) );
+
+	}
+
+	/**
+	 * Get a path for display, relative to the WordPress root when possible.
+	 *
+	 * @since 2.6.0
+	 * @param string $path Absolute path.
+	 * @return string
+	 */
+	public static function get_display_path( $path ) {
+
+		$path    = wp_normalize_path( (string) $path );
+		$abspath = wp_normalize_path( ABSPATH );
+
+		if ( 0 === strpos( $path, $abspath ) ) {
+			return '/' . substr( $path, strlen( $abspath ) );
+		}
+
+		return $path;
+
+	}
+
+	/**
+	 * Make sure a valid log file exists and the option points to it.
+	 *
+	 * Runs in the main site context. When the stored path is missing or not
+	 * valid (e.g. the site was moved), a new file is created. If logging is
+	 * enabled, WP_DEBUG_LOG is pointed at the new file.
+	 *
+	 * @since 2.6.0
+	 * @return string|false The valid log file path.
+	 */
+	public function ensure_valid_log_file_path() {
+
+		self::ensure_log_directory_protected();
+
+		$current = get_option( 'debug_log_manager_file_path' );
+
+		if ( self::is_valid_log_file_path( $current ) ) {
+			return self::create_log_file( $current ) ? $current : false;
+		}
+
+		$new_path = self::generate_log_file_path();
+
+		if ( false === $new_path || ! self::create_log_file( $new_path ) ) {
+			return false;
+		}
+
+		if ( self::is_logging_enabled() ) {
+			try {
+				$this->set_wp_debug_log_constant( $new_path );
+			} catch ( \Exception $e ) {
+				wp_delete_file( $new_path );
+				return false;
+			}
+		}
+
+		update_option( 'debug_log_manager_file_path', $new_path, false );
+
+		return $new_path;
+
+	}
+
+	/**
+	 * Rename a log file that uses the weak pre-2.6.0 naming to a random name.
+	 *
+	 * @since 2.6.0
+	 * @param string $old_path Current log file path.
+	 * @return string|false The new path, or false if the file was left in place.
+	 */
+	public function migrate_log_file_name( $old_path ) {
+
+		if ( ! self::is_valid_log_file_path( $old_path ) || ! is_file( $old_path ) ) {
+			return false;
+		}
+
+		$new_path = self::generate_log_file_path();
+
+		if ( false === $new_path || ! self::is_valid_log_file_path( $new_path ) ) {
+			return false;
+		}
+
+		if ( ! rename( $old_path, $new_path ) ) {
+			return false;
+		}
+
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- permissions are best effort.
+		@chmod( $new_path, 0640 );
+
+		if ( self::is_logging_enabled() ) {
+			try {
+				$this->set_wp_debug_log_constant( $new_path );
+			} catch ( \Exception $e ) {
+				// Put the file back so the old WP_DEBUG_LOG value keeps working.
+				rename( $new_path, $old_path );
+				return false;
+			}
+		}
+
+		update_option( 'debug_log_manager_file_path', $new_path, false );
+
+		// Requests that started before wp-config.php changed may have recreated
+		// the old file. Move those entries over and remove it.
+		clearstatcache();
+
+		if ( is_file( $old_path ) && ! is_link( $old_path ) ) {
+			$stray = file_get_contents( $old_path );
+
+			if ( is_string( $stray ) && '' !== $stray ) {
+				file_put_contents( $new_path, $stray, FILE_APPEND | LOCK_EX );
+			}
+
+			wp_delete_file( $old_path );
+		}
+
+		return $new_path;
+
+	}
+
+	/* ----------------------------------------------------------------------
+	 * Upgrade routine
+	 * ------------------------------------------------------------------- */
+
+	/**
+	 * Run the upgrade routine once per plugin version.
+	 *
+	 * @hooked init
+	 * @since 2.6.0
+	 */
+	public function maybe_upgrade() {
+
+		if ( ! \Debug_Log_Manager::is_allowed_site() ) {
+			return;
+		}
+
+		if ( DLM__VERSION === get_option( 'dlm_version' ) ) {
+			return;
+		}
+
+		if ( ! self::acquire_lock( self::UPGRADE_LOCK_OPTION ) ) {
+			return;
+		}
+
+		$this->run_upgrade();
+
+		update_option( 'dlm_version', DLM__VERSION, false );
+
+		self::release_lock( self::UPGRADE_LOCK_OPTION );
+
+	}
+
+	/**
+	 * Protect the log directory, make sure the log path is valid and replace
+	 * weak legacy file names. Safe to run more than once.
+	 *
+	 * @since 2.6.0
+	 */
+	public function run_upgrade() {
+
+		$path = $this->ensure_valid_log_file_path();
+
+		if ( false !== $path && self::is_legacy_log_file_name( $path ) ) {
+			$this->migrate_log_file_name( $path );
+		}
+
+	}
+
+	/**
+	 * Take a lock stored as an option row. INSERT IGNORE makes this atomic,
+	 * unlike add_option(), which overwrites an existing row.
+	 *
+	 * @since 2.6.0
+	 * @param string $name Option name used as the lock.
+	 * @param int    $ttl  Seconds after which a lock is treated as stale.
+	 * @return bool
+	 */
+	private static function acquire_lock( $name, $ttl = 300 ) {
+
+		global $wpdb;
+
+		$now = time();
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- an atomic insert is the point here.
+		$inserted = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')", $name, (string) $now ) );
+
+		if ( 1 === $inserted ) {
+			return true;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery -- read the lock row directly, not from the options cache.
+		$since = (int) $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name ) );
+
+		if ( $since > 0 && ( $now - $since ) < $ttl ) {
+			return false;
+		}
+
+		self::release_lock( $name );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$inserted = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')", $name, (string) $now ) );
+
+		return ( 1 === $inserted );
+
+	}
+
+	/**
+	 * Release a lock taken by acquire_lock().
+	 *
+	 * @since 2.6.0
+	 * @param string $name Option name used as the lock.
+	 */
+	private static function release_lock( $name ) {
+
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$wpdb->delete( $wpdb->options, array( 'option_name' => $name ) );
+
+	}
+
+	/* ----------------------------------------------------------------------
+	 * wp-config.php constants
+	 * ------------------------------------------------------------------- */
+
+	/**
+	 * Point WP_DEBUG_LOG at a log file.
+	 *
+	 * @since 2.6.0
+	 * @throws \Exception If wp-config.php cannot be updated.
+	 * @param string $path Log file path.
+	 */
+	private function set_wp_debug_log_constant( $path ) {
+
+		$this->wp_config->update( 'constant', 'WP_DEBUG_LOG', $path, array( 'add' => true, 'raw' => false, 'normalize' => false ) );
+
+	}
+
+	/**
+	 * Add the debug constants DLM manages to wp-config.php.
+	 *
+	 * @since 2.6.0
+	 * @throws \Exception If wp-config.php cannot be updated.
+	 * @param string $log_file_path              Log file path.
+	 * @param string $modify_script_debug_status enabled | disabled.
+	 */
+	private function add_debug_constants( $log_file_path, $modify_script_debug_status ) {
+
+		$raw_options = array(
+			'add'       => true, // Add the config if missing.
+			'raw'       => true, // Display value in raw format without quotes.
+			'normalize' => false, // Normalize config output using WP Coding Standards.
+		);
+
+		$this->wp_config->update( 'constant', 'WP_DEBUG', 'true', $raw_options );
+
+		if ( 'enabled' === $modify_script_debug_status ) {
+			$this->wp_config->update( 'constant', 'SCRIPT_DEBUG', 'true', $raw_options );
+		}
+
+		$this->set_wp_debug_log_constant( $log_file_path );
+		$this->wp_config->update( 'constant', 'WP_DEBUG_DISPLAY', 'false', $raw_options );
+		$this->wp_config->update( 'constant', 'DISALLOW_FILE_EDIT', 'false', $raw_options );
+
+	}
+
+	/**
+	 * Remove the debug constants DLM manages from wp-config.php.
+	 *
+	 * @since 2.6.0
+	 * @throws \Exception If wp-config.php cannot be updated.
+	 * @param string $modify_script_debug_status enabled | disabled.
+	 * @param bool   $keep_file_edit_lock        Keep DISALLOW_FILE_EDIT when it is set to true.
+	 */
+	public function remove_debug_constants( $modify_script_debug_status, $keep_file_edit_lock = false ) {
+
+		$this->wp_config->remove( 'constant', 'WP_DEBUG' );
+
+		if ( 'enabled' === $modify_script_debug_status ) {
+			$this->wp_config->remove( 'constant', 'SCRIPT_DEBUG' );
+		}
+
+		$this->wp_config->remove( 'constant', 'WP_DEBUG_LOG' );
+		$this->wp_config->remove( 'constant', 'WP_DEBUG_DISPLAY' );
+
+		if ( $keep_file_edit_lock ) {
+			// Only remove the value DLM sets when logging is enabled (false). A
+			// true value means the editor was disabled on purpose: keep it.
+			$value = $this->wp_config->get_value( 'constant', 'DISALLOW_FILE_EDIT' );
+
+			if ( null !== $value && 'false' === strtolower( trim( $value ) ) ) {
+				$this->wp_config->remove( 'constant', 'DISALLOW_FILE_EDIT' );
+			}
+		} else {
+			$this->wp_config->remove( 'constant', 'DISALLOW_FILE_EDIT' );
+		}
+
+	}
+
+	/**
+	 * Copy entries from a debug.log that WP_DEBUG_LOG already points to into
+	 * the DLM log file.
+	 *
+	 * @since 2.6.0
+	 * @throws \Exception If wp-config.php cannot be read.
+	 * @param string $dlm_log_file_path DLM log file path.
+	 * @return bool Whether entries were copied.
+	 */
+	private function import_existing_debug_log( $dlm_log_file_path ) {
+
+		if ( ! $this->wp_config->exists( 'constant', 'WP_DEBUG_LOG' ) ) {
+			return false;
+		}
+
+		$raw_value = trim( (string) $this->wp_config->get_value( 'constant', 'WP_DEBUG_LOG' ) );
+		$is_quoted = ( '' !== $raw_value && in_array( $raw_value[0], array( "'", '"' ), true ) );
+		$value     = trim( $raw_value, "'\"" );
+		$lowered   = strtolower( $value );
+
+		if ( ! $is_quoted && in_array( $lowered, array( 'true', '1' ), true ) ) {
+			// Default location.
+			$source = WP_CONTENT_DIR . '/debug.log';
+		} elseif ( $is_quoted && '' !== $value && ! in_array( $lowered, array( 'false', '0' ), true ) ) {
+			// Custom path.
+			$source = $value;
+		} else {
+			// false, or an expression we do not evaluate.
+			return false;
+		}
+
+		return $this->copy_log_into( $source, $dlm_log_file_path );
+
+	}
+
+	/**
+	 * Append the newest part of a log file to the DLM log, then delete the
+	 * source if it is inside the WordPress install.
+	 *
+	 * @since 2.6.0
+	 * @param string $source      Source log file.
+	 * @param string $destination DLM log file.
+	 * @return bool Whether entries were copied.
+	 */
+	private function copy_log_into( $source, $destination ) {
+
+		if ( ! is_string( $source ) || '' === $source || is_link( $source ) || ! is_file( $source ) || ! is_readable( $source ) ) {
+			return false;
+		}
+
+		if ( '.log' !== strtolower( substr( $source, -4 ) ) ) {
+			return false;
+		}
+
+		$real_source      = realpath( $source );
+		$real_destination = realpath( $destination );
+
+		if ( false === $real_source || $real_source === $real_destination ) {
+			return false;
+		}
+
+		// Stream the newest bytes, up to the size cap, so a huge file is never
+		// loaded into memory.
+		$log_trimmer = new Log_Trimmer();
+		$max_bytes   = $log_trimmer->get_max_log_size_bytes();
+		$size        = (int) filesize( $source );
+		$offset      = max( 0, $size - $max_bytes );
+
+		$in = fopen( $source, 'rb' );
+
+		if ( false === $in ) {
+			return false;
+		}
+
+		$out = fopen( $destination, 'ab' );
+
+		if ( false === $out ) {
+			fclose( $in );
+			return false;
+		}
+
+		$copied = false;
+
+		if ( flock( $out, LOCK_EX ) ) {
+			if ( $offset > 0 && 0 === fseek( $in, $offset ) ) {
+				fgets( $in ); // Skip the partial first line.
+			}
+
+			$copied = ( false !== stream_copy_to_stream( $in, $out ) );
+			fflush( $out );
+			flock( $out, LOCK_UN );
+		}
+
+		fclose( $in );
+		fclose( $out );
+
+		if ( ! $copied ) {
+			return false;
+		}
+
+		// Only delete logs inside the WordPress install. A log kept outside the
+		// web root was put there on purpose.
+		$real_source     = wp_normalize_path( $real_source );
+		$allowed_parents = array_filter( array( realpath( WP_CONTENT_DIR ), realpath( ABSPATH ) ) );
+
+		foreach ( $allowed_parents as $parent ) {
+			if ( 0 === strpos( $real_source, trailingslashit( wp_normalize_path( $parent ) ) ) ) {
+				wp_delete_file( $source );
+				break;
+			}
+		}
+
+		return true;
+
+	}
+
+	/* ----------------------------------------------------------------------
+	 * Status output
+	 * ------------------------------------------------------------------- */
+
+	/**
+	 * Localize a log or option timestamp for display.
+	 *
+	 * @since 2.6.0
+	 * @param string $timestamp Timestamp string.
+	 * @param string $format    Date format.
+	 * @return string
+	 */
+	private function localize_timestamp( $timestamp, $format ) {
+
+		if ( ! is_string( $timestamp ) || '' === $timestamp ) {
+			return '';
+		}
+
+		$time = strtotime( $timestamp );
+
+		if ( false === $time ) {
+			return $timestamp;
+		}
+
+		if ( function_exists( 'wp_date' ) ) {
+			return (string) wp_date( $format, $time );
+		}
+
+		return date_i18n( $format, $time );
+
+	}
+
 	/**
 	 * Get status of WP_DEBUG
 	 *
@@ -49,30 +874,17 @@ class Debug_Log {
 	 */
 	public function get_status() {
 
-    	// If non-existent, create an empty index to prevent directory browsing and download of the debug log file
-    	$uploads_path = wp_upload_dir()['basedir'] . '/debug-log-manager';
-        if ( ! is_file( $uploads_path . '/index.php' ) ) {
-	        file_put_contents( $uploads_path . '/index.php', '<?php // Nothing to show here' );    	
-        }
+		$value     = self::get_logging_info();
+		$status    = $value['status'];
+		$date_time = $this->localize_timestamp( $value['on'], 'M j, Y - H:i:s' );
 
-		$value 		= get_option( 'debug_log_manager' );
-		$status 	= $value['status'];
-
-		if ( function_exists( 'wp_date' ) ) {
-			$date_time 	= wp_date( 'M j, Y - H:i:s', strtotime( $value['on'] ) );
+		if ( 'enabled' === $status ) {
+			$status_label = esc_html__( 'enabled', 'debug-log-manager' );
 		} else {
-			$date_time 	= date_i18n( 'M j, Y - H:i:s', strtotime( $value['on'] ) );
+			$status_label = esc_html__( 'disabled', 'debug-log-manager' );
 		}
 
-		if ( 'enabled' == $status ) {
-
-			return '<div id="debug-log-status" class="dlm-log-status"><strong>' . esc_html__( 'Error Logging', 'debug-log-manager' ) . '</strong>: ' . ucfirst( esc_html__( 'enabled', 'debug-log-manager' ) ) . ' ' . esc_html__( 'on', 'debug-log-manager' ) . ' ' . esc_html( $date_time ) . '</div>';
-
-		} elseif ( 'disabled' == $status ) {
-
-			return '<div id="debug-log-status" class="dlm-log-status"><strong>' . esc_html__( 'Error Logging', 'debug-log-manager' ) . '</strong>: ' . ucfirst( esc_html__( 'disabled', 'debug-log-manager' ) ) . ' ' . esc_html__( 'on', 'debug-log-manager' ) . ' ' . esc_html( $date_time ) . '</div>';
-
-		} else {}
+		return '<div id="debug-log-status" class="dlm-log-status"><strong>' . esc_html__( 'Error Logging', 'debug-log-manager' ) . '</strong>: ' . ucfirst( $status_label ) . ' ' . esc_html__( 'on', 'debug-log-manager' ) . ' ' . esc_html( $date_time ) . '</div>';
 
 	}
 
@@ -83,26 +895,66 @@ class Debug_Log {
 	 */
 	public function get_autorefresh_status() {
 
-		if ( false !== get_option( 'debug_log_manager_autorefresh' ) ) {
+		$autorefresh_status = get_option( 'debug_log_manager_autorefresh', 'disabled' );
 
-			$autorefresh_status = get_option( 'debug_log_manager_autorefresh' );
-
+		if ( 'enabled' === $autorefresh_status ) {
+			$status_label = esc_html__( 'enabled', 'debug-log-manager' );
 		} else {
-
-			$autorefresh_status = 'disabled';
-	        update_option( 'debug_log_manager_autorefresh', $autorefresh_status, false );
-
+			$status_label = esc_html__( 'disabled', 'debug-log-manager' );
 		}
 
-		if ( 'enabled' == $autorefresh_status ) {
+		return '<div id="debug-autorefresh-status" class="dlm-autorefresh-status"><strong>' . esc_html__( 'Auto-Refresh', 'debug-log-manager' ) . '</strong>: ' . ucfirst( $status_label ) . '</div>';
 
-			return '<div id="debug-autorefresh-status" class="dlm-autorefresh-status"><strong>Auto-Refresh</strong>: ' . ucfirst( esc_html__( 'enabled', 'debug-log-manager' ) ) . '</div>';
+	}
 
-		} elseif ( 'disabled' == $autorefresh_status ) {
+	/* ----------------------------------------------------------------------
+	 * Admin AJAX
+	 * ------------------------------------------------------------------- */
 
-			return '<div id="debug-autorefresh-status" class="dlm-autorefresh-status"><strong>Auto-Refresh</strong>: ' . ucfirst( esc_html__( 'disabled', 'debug-log-manager' ) ) . '</div>';
+	/**
+	 * Verify an admin AJAX request: POST only, capability and nonce. Sends a
+	 * JSON error and exits when the check fails.
+	 *
+	 * @since 2.6.0
+	 * @param string $nonce_action Nonce action for this request.
+	 */
+	private function verify_admin_ajax_request( $nonce_action ) {
 
+		$method = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ) : '';
+
+		if ( 'POST' !== $method ) {
+			wp_send_json_error( array( 'message' => esc_html__( 'Invalid request method.', 'debug-log-manager' ) ), 405 );
 		}
+
+		if ( ! \Debug_Log_Manager::current_user_can_manage() ) {
+			wp_send_json_error( array( 'message' => esc_html__( 'You are not allowed to do this.', 'debug-log-manager' ) ), 403 );
+		}
+
+		$nonce = isset( $_POST['nonce'] ) ? sanitize_text_field( wp_unslash( $_POST['nonce'] ) ) : '';
+
+		if ( '' === $nonce || ! wp_verify_nonce( $nonce, $nonce_action ) ) {
+			wp_send_json_error( array( 'message' => esc_html__( 'Your session has expired. Please reload the page.', 'debug-log-manager' ) ), 403 );
+		}
+
+	}
+
+	/**
+	 * Get the log file size for display.
+	 *
+	 * @since 2.6.0
+	 * @return string
+	 */
+	private function get_log_file_size() {
+
+		$path = self::get_log_file_path();
+
+		clearstatcache();
+
+		if ( false === $path || ! is_file( $path ) ) {
+			return size_format( 0 );
+		}
+
+		return size_format( (int) filesize( $path ) );
 
 	}
 
@@ -113,199 +965,103 @@ class Debug_Log {
 	 */
 	public function toggle_debugging() {
 
-		if ( isset( $_REQUEST ) && current_user_can( 'manage_options' ) ) {			
-			if ( wp_verify_nonce( sanitize_text_field( $_REQUEST['nonce'] ), 'dlm-app' . get_current_user_id() ) ) {
-				
-				$log_info 				= get_option( 'debug_log_manager' );
-		        $dlm_debug_log_file_path 	= get_option( 'debug_log_manager_file_path' );
-		        $modify_script_debug_status = get_option( 'debug_log_manager_modify_script_debug', 'enabled' );
+		$this->verify_admin_ajax_request( 'dlm_toggle_debugging' );
 
-				if ( function_exists( 'wp_date' ) ) {
-					$date_time 	= wp_date( 'M j, Y - H:i:s' ); // Localized according to WP timezone settings
-				} else {
-					$date_time 	= date_i18n( 'M j, Y - H:i:s' );
+		$log_info                   = self::get_logging_info();
+		$modify_script_debug_status = get_option( 'debug_log_manager_modify_script_debug', 'enabled' );
+		$date_time                  = $this->localize_timestamp( gmdate( 'Y-m-d H:i:s' ), 'M j, Y - H:i:s' );
+		$date_time_for_option       = gmdate( 'M j, Y H:i:s' ); // in UTC
 
-				}
-				$date_time_for_option 	= date( 'M j, Y H:i:s' ); // in UTC
+		if ( 'enabled' !== $log_info['status'] ) {
 
-				if ( 'disabled' == $log_info['status']  ) {
+			$log_file_path = $this->ensure_valid_log_file_path();
 
-					$option_value = array(
-						'status'	=> 'enabled',
-						'on'		=> $date_time_for_option,
-					);
-
-					update_option( 'debug_log_manager', $option_value, false );
-
-					// If WP_DEBUG_LOG is defined, copy content of existing debug.log file into the log file created by this plugin
-
-					if ( $this->wp_config->exists( 'constant', 'WP_DEBUG_LOG' ) ) {
-
-						$wp_debug_log_const = $this->wp_config->get_value( 'constant', 'WP_DEBUG_LOG' );
-
-						if ( in_array( $wp_debug_log_const, array( 'true', 'false' ), true ) ) {
-							$wp_debug_log_const = (bool) $wp_debug_log_const;
-						}
-
-						if ( is_bool( $wp_debug_log_const ) ) {
-							// WP_DEBUG_LOG is true or false. Log file is in default location of /wp-content/debug.log. 
-
-							if ( is_file( WP_CONTENT_DIR . '/debug.log' ) ) {
-								// Copy existing debug log content to this plugin's debug log.
-								$default_debug_log_content = file_get_contents( WP_CONTENT_DIR . '/debug.log' );
-								file_put_contents( $dlm_debug_log_file_path, $default_debug_log_content );
-								unlink( realpath( WP_CONTENT_DIR . '/debug.log' ) ); // delete existing debug log
-							}
-
-						} elseif ( is_string( $wp_debug_log_const ) ) {
-							// WP_DEBUG_LOG is custom path to log file. Copy existing debug log content to this plugin's debug log.
-
-							if ( is_file( $wp_debug_log_const ) && ( $wp_debug_log_const != $dlm_debug_log_file_path ) ) {
-								$custom_debug_log_content = file_get_contents( $wp_debug_log_const );
-								file_put_contents( $dlm_debug_log_file_path, $custom_debug_log_content );
-								unlink( $wp_debug_log_const ); // delete existing debug log
-							}
-
-						}
-
-						$copy = true; // existing debug.log file's entries are copied to this plugin's debug.log file
-
-					} else {
-
-						$copy = false; // existing debug.log file's entries are NOT copied to this plugin's debug.log file
-
-					}
-
-					$log_trimmer = new Log_Trimmer();
-					$log_trimmer->maybe_trim_log( $dlm_debug_log_file_path );
-
-					// Define Debug constants in wp-config.php
-
-					$options = array(
-						'add'       => true, // Add the config if missing.
-						'raw'       => true, // Display value in raw format without quotes.
-						'normalize' => false, // Normalize config output using WP Coding Standards.
-					);
-
-					$this->wp_config->update( 'constant', 'WP_DEBUG', 'true', $options );
-
-					if ( 'enabled' == $modify_script_debug_status ) {
-						$options = array(
-							'add'       => true, // Add the config if missing.
-							'raw'       => true, // Display value in raw format without quotes.
-							'normalize' => false, // Normalize config output using WP Coding Standards.
-						);
-
-						$this->wp_config->update( 'constant', 'SCRIPT_DEBUG', 'true', $options );
-					}
-
-					$options = array(
-						'add'       => true, // Add the config if missing.
-						'raw'       => false, // Display value in raw format without quotes.
-						'normalize' => false, // Normalize config output using WP Coding Standards.
-					);
-
-					$this->wp_config->update( 'constant', 'WP_DEBUG_LOG', get_option( 'debug_log_manager_file_path' ), $options );
-
-					$options = array(
-						'add'       => true, // Add the config if missing.
-						'raw'       => true, // Display value in raw format without quotes.
-						'normalize' => false, // Normalize config output using WP Coding Standards.
-					);
-
-					$this->wp_config->update( 'constant', 'WP_DEBUG_DISPLAY', 'false', $options );
-
-					$options = array(
-						'add'       => true, // Add the config if missing.
-						'raw'       => true, // Display value in raw format without quotes.
-						'normalize' => false, // Normalize config output using WP Coding Standards.
-					);
-
-					$this->wp_config->update( 'constant', 'DISALLOW_FILE_EDIT', 'false', $options );
-
-					// Get the debug.log file size
-
-					$log_file_path 		= get_option( 'debug_log_manager_file_path' );
-					$log_file_shortpath = str_replace( sanitize_text_field( $_SERVER['DOCUMENT_ROOT'] ), "", $log_file_path );
-					$file_size 			= size_format( (int) filesize( $log_file_path ) );
-
-					// Prepare entries from the debug log for the data table
-
-					$errors_master_list = json_decode( $this->get_processed_entries(), true );
-
-					$n = 1;
-					$entries = array();
-
-					foreach ( $errors_master_list as $error ) {
-
-						if ( function_exists( 'wp_date' ) ) {
-							$localized_timestamp 	= wp_date( 'M j, Y - H:i:s', strtotime( $error['occurrences'][0] ) ); // last occurrence
-						} else {
-							$localized_timestamp 	= date_i18n( 'M j, Y - H:i:s', strtotime( $error['occurrences'][0] ) );
-						}
-
-						$occurrence_count 		= count( $error['occurrences'] );
-
-						$entry = array( 
-								$n, 
-								$error['type'], 
-								wp_kses_post( $error['details'] ), 
-								$localized_timestamp . '<br /><span class="dlm-faint">(' . sprintf( _n( '%s occurrence logged', '%s occurrences logged', $occurrence_count, 'debug-log-manager' ), number_format_i18n( $occurrence_count ) ) . ')<span>',
-						);
-
-						$entries[] = $entry;
-
-						$n++;
-
-					}
-
-					// Assemble data to return
-
-					$data = array(
-						'status'	=> 'enabled',
-						'copy'		=> $copy,
-						'message' 	=> '<strong>' . esc_html__( 'Error Logging', 'debug-log-manager' ) . '</strong>: ' . esc_html__( 'Enabled on', 'debug-log-manager' ) . ' ' . esc_html( $date_time ),
-						'entries'	=> $entries,
-						'size'		=> $file_size,
-					);
-
-					echo json_encode( $data );
-
-				} elseif ( 'enabled' == $log_info['status'] ) {
-
-					$option_value = array(
-						'status'	=> 'disabled',
-						'on'		=> $date_time_for_option,
-					);
-
-					update_option( 'debug_log_manager', $option_value, false );
-
-					// Remove Debug constants in wp-config.php
-
-					$this->wp_config->remove( 'constant', 'WP_DEBUG' );
-					if ( 'enabled' == $modify_script_debug_status ) {
-						$this->wp_config->remove( 'constant', 'SCRIPT_DEBUG' );
-					}
-					$this->wp_config->remove( 'constant', 'WP_DEBUG_LOG' );
-					$this->wp_config->remove( 'constant', 'WP_DEBUG_DISPLAY' );
-					$this->wp_config->remove( 'constant', 'DISALLOW_FILE_EDIT' );
-
-					// Assemble data to return
-
-					$data = array(
-						'status'	=> 'disabled',
-						'copy'		=> false,
-						'message' 	=> '<strong>' . esc_html__( 'Error Logging', 'debug-log-manager' ) . '</strong>: ' . esc_html__( 'Disabled on', 'debug-log-manager' ) . ' ' . esc_html( $date_time ),
-						'entries'	=> '',
-						'size'		=> '',
-					);
-
-					echo json_encode( $data );
-
-				} else {}
-			
+			if ( false === $log_file_path ) {
+				wp_send_json_error( array( 'message' => esc_html__( 'The log file could not be created. Please check that the uploads directory is writable.', 'debug-log-manager' ) ), 500 );
 			}
+
+			try {
+				// If WP_DEBUG_LOG is defined, copy entries of the existing debug.log file into the log file created by this plugin.
+				$copy = $this->import_existing_debug_log( $log_file_path );
+
+				$log_trimmer = new Log_Trimmer();
+				$log_trimmer->maybe_trim_log( $log_file_path );
+
+				// Write wp-config.php before saving the status, so the two never disagree.
+				$this->add_debug_constants( $log_file_path, $modify_script_debug_status );
+			} catch ( \Exception $e ) {
+				try {
+					$this->remove_debug_constants( $modify_script_debug_status, true );
+				} catch ( \Exception $rollback_exception ) {
+					// Nothing more we can do. The error below tells the user.
+				}
+
+				wp_send_json_error( array( 'message' => esc_html__( 'wp-config.php could not be updated, so error logging was not enabled. Please check that wp-config.php is writable.', 'debug-log-manager' ) ), 500 );
+			}
+
+			update_option(
+				'debug_log_manager',
+				array(
+					'status' => 'enabled',
+					'on'     => $date_time_for_option,
+				),
+				false
+			);
+
+			wp_send_json_success(
+				array(
+					'status'  => 'enabled',
+					'copy'    => $copy,
+					'message' => '<strong>' . esc_html__( 'Error Logging', 'debug-log-manager' ) . '</strong>: ' . esc_html__( 'Enabled on', 'debug-log-manager' ) . ' ' . esc_html( $date_time ),
+					'entries' => $this->format_entries_for_ajax( $this->get_processed_entries_array() ),
+					'size'    => $this->get_log_file_size(),
+				)
+			);
+
 		}
+
+		try {
+			$this->remove_debug_constants( $modify_script_debug_status );
+		} catch ( \Exception $e ) {
+			wp_send_json_error( array( 'message' => esc_html__( 'wp-config.php could not be updated, so error logging was not disabled. Please check that wp-config.php is writable.', 'debug-log-manager' ) ), 500 );
+		}
+
+		update_option(
+			'debug_log_manager',
+			array(
+				'status' => 'disabled',
+				'on'     => $date_time_for_option,
+			),
+			false
+		);
+
+		wp_send_json_success(
+			array(
+				'status'  => 'disabled',
+				'copy'    => false,
+				'message' => '<strong>' . esc_html__( 'Error Logging', 'debug-log-manager' ) . '</strong>: ' . esc_html__( 'Disabled on', 'debug-log-manager' ) . ' ' . esc_html( $date_time ),
+				'entries' => array(),
+				'size'    => '',
+			)
+		);
+
+	}
+
+	/**
+	 * Flip an enabled/disabled option.
+	 *
+	 * @since 2.6.0
+	 * @param string $option_name Option name.
+	 * @param string $default     Default value.
+	 * @return string The new value.
+	 */
+	private function toggle_option_status( $option_name, $default ) {
+
+		$new_status = ( 'enabled' === get_option( $option_name, $default ) ) ? 'disabled' : 'enabled';
+
+		update_option( $option_name, $new_status, false );
+
+		return $new_status;
 
 	}
 
@@ -316,37 +1072,17 @@ class Debug_Log {
 	 */
 	public function toggle_autorefresh() {
 
-		if ( isset( $_REQUEST ) && current_user_can( 'manage_options' ) ) {			
-			if ( wp_verify_nonce( sanitize_text_field( $_REQUEST['nonce'] ), 'dlm-app' . get_current_user_id() ) ) {
-				
-				$autorefresh_status = get_option( 'debug_log_manager_autorefresh' );
+		$this->verify_admin_ajax_request( 'dlm_toggle_autorefresh' );
 
-				if ( $autorefresh_status == 'disabled' ) {
+		$status = $this->toggle_option_status( 'debug_log_manager_autorefresh', 'disabled' );
+		$label  = ( 'enabled' === $status ) ? esc_html__( 'Enabled', 'debug-log-manager' ) : esc_html__( 'Disabled', 'debug-log-manager' );
 
-			        update_option( 'debug_log_manager_autorefresh', 'enabled', false );
-
-					$data = array(
-						'status'	=> 'enabled',
-						'message' 	=> '<strong>' . esc_html__( 'Auto-Refresh', 'debug-log-manager' ) . '</strong>: ' . esc_html__( 'Enabled', 'debug-log-manager' ),
-					);
-
-					echo json_encode( $data );
-
-				} elseif ( $autorefresh_status == 'enabled' ) {
-
-			        update_option( 'debug_log_manager_autorefresh', 'disabled', false );
-
-					$data = array(
-						'status'	=> 'disabled',
-						'message' 	=> '<strong>' . esc_html__( 'Auto-Refresh', 'debug-log-manager' ) . '</strong>: ' . esc_html__( 'Disabled', 'debug-log-manager' ),
-					);
-
-					echo json_encode( $data );
-
-				} else {}
-
-			}
-		}
+		wp_send_json_success(
+			array(
+				'status'  => $status,
+				'message' => '<strong>' . esc_html__( 'Auto-Refresh', 'debug-log-manager' ) . '</strong>: ' . $label,
+			)
+		);
 
 	}
 
@@ -357,35 +1093,9 @@ class Debug_Log {
 	 */
 	public function toggle_js_error_logging() {
 
-		if ( isset( $_REQUEST ) && current_user_can( 'manage_options' ) ) {			
-			if ( wp_verify_nonce( sanitize_text_field( $_REQUEST['nonce'] ), 'dlm-app' . get_current_user_id() ) ) {
-				
-				$js_error_logging_status = get_option( 'debug_log_manager_js_error_logging', 'enabled' );
+		$this->verify_admin_ajax_request( 'dlm_toggle_js_error_logging' );
 
-				if ( $js_error_logging_status == 'disabled' ) {
-
-			        update_option( 'debug_log_manager_js_error_logging', 'enabled', false );
-
-					$data = array(
-						'status'	=> 'enabled',
-					);
-
-					echo json_encode( $data );
-
-				} elseif ( $js_error_logging_status == 'enabled' ) {
-
-			        update_option( 'debug_log_manager_js_error_logging', 'disabled', false );
-
-					$data = array(
-						'status'	=> 'disabled',
-					);
-
-					echo json_encode( $data );
-
-				} else {}
-
-			}
-		}
+		wp_send_json_success( array( 'status' => $this->toggle_option_status( 'debug_log_manager_js_error_logging', 'enabled' ) ) );
 
 	}
 
@@ -396,1310 +1106,545 @@ class Debug_Log {
 	 */
 	public function toggle_script_debug_modification_status() {
 
-		if ( isset( $_REQUEST ) && current_user_can( 'manage_options' ) ) {			
-			if ( wp_verify_nonce( sanitize_text_field( $_REQUEST['nonce'] ), 'dlm-app' . get_current_user_id() ) ) {
-				
-				$modify_script_debug_status = get_option( 'debug_log_manager_modify_script_debug', 'enabled' );
+		$this->verify_admin_ajax_request( 'dlm_toggle_script_debug_mod' );
 
-				if ( $modify_script_debug_status == 'disabled' ) {
-
-			        update_option( 'debug_log_manager_modify_script_debug', 'enabled', false );
-
-					$data = array(
-						'status'	=> 'enabled',
-					);
-
-					echo json_encode( $data );
-
-				} elseif ( $modify_script_debug_status == 'enabled' ) {
-
-			        update_option( 'debug_log_manager_modify_script_debug', 'disabled', false );
-
-					$data = array(
-						'status'	=> 'disabled',
-					);
-
-					echo json_encode( $data );
-
-				} else {}
-
-			}
-		}
+		wp_send_json_success( array( 'status' => $this->toggle_option_status( 'debug_log_manager_modify_script_debug', 'enabled' ) ) );
 
 	}
-	
+
 	/**
-	 * Toggle processing non-UTC timezones status
+	 * Toggle processing non-UTC timezones status.
+	 *
+	 * Since 2.6.0 all timezones are always parsed and the setting is no longer
+	 * shown. The handler is kept so older cached admin pages keep working.
 	 *
 	 * @since 1.3.0
 	 */
 	public function toggle_process_non_utc_timezones_status() {
 
-		if ( isset( $_REQUEST ) && current_user_can( 'manage_options' ) ) {			
-			if ( wp_verify_nonce( sanitize_text_field( $_REQUEST['nonce'] ), 'dlm-app' . get_current_user_id() ) ) {
-				
-				$process_non_utc_timezones_status = get_option( 'debug_log_manager_process_non_utc_timezones', 'enabled' );
+		$this->verify_admin_ajax_request( 'dlm_toggle_process_non_utc_timezones' );
 
-				if ( $process_non_utc_timezones_status == 'disabled' ) {
+		wp_send_json_success( array( 'status' => $this->toggle_option_status( 'debug_log_manager_process_non_utc_timezones', 'enabled' ) ) );
 
-			        update_option( 'debug_log_manager_process_non_utc_timezones', 'enabled', false );
+	}
 
-					$data = array(
-						'status'	=> 'enabled',
-					);
+	/* ----------------------------------------------------------------------
+	 * Log parsing
+	 * ------------------------------------------------------------------- */
 
-					echo json_encode( $data );
+	/**
+	 * Split raw log text into entries. A new entry starts only at a timestamp
+	 * at the start of a line. Text without a timestamp of its own (stack
+	 * traces, print_r() dumps) stays with the entry above it. Text before
+	 * the first timestamp is kept as its own entry.
+	 *
+	 * @since 2.6.0
+	 * @param string $log Raw log text.
+	 * @return string[] Entries, oldest first.
+	 */
+	public function split_log_entries( $log ) {
 
-				} elseif ( $process_non_utc_timezones_status == 'enabled' ) {
+		$entry_start = '/^' . self::TIMESTAMP_REGEX . '/';
+		$entries     = array();
+		$current     = null;
 
-			        update_option( 'debug_log_manager_process_non_utc_timezones', 'disabled', false );
+		foreach ( explode( "\n", $log ) as $line ) {
+			$line = rtrim( $line, "\r" );
 
-					$data = array(
-						'status'	=> 'disabled',
-					);
-
-					echo json_encode( $data );
-
-				} else {}
-
+			if ( 1 === preg_match( $entry_start, $line ) ) {
+				if ( null !== $current ) {
+					$entries[] = $current;
+				}
+				$current = $line;
+			} elseif ( null === $current ) {
+				$current = $line;
+			} else {
+				$current .= "\n" . $line;
 			}
 		}
 
+		if ( null !== $current ) {
+			$entries[] = $current;
+		}
+
+		$non_empty = array();
+
+		foreach ( $entries as $entry ) {
+			$entry = rtrim( $entry );
+
+			if ( '' !== trim( $entry ) ) {
+				$non_empty[] = $entry;
+			}
+		}
+
+		return $non_empty;
 
 	}
+
 	/**
-	 * Get the processed debug log data
+	 * Classify a log message.
 	 *
-	 * @return string $errors_master_list The processed error log entries
-	 * @since 1.2.0
+	 * JavaScript entries are matched by prefix only, so text inside a
+	 * browser-submitted message cannot change the type.
+	 *
+	 * @since 2.6.0
+	 * @param string $message Log message without the timestamp.
+	 * @return array Type key, type label and the message without its type prefix.
 	 */
-	public function get_processed_entries() {
+	private function classify_message( $message ) {
 
-		// Paths with no trailing slash (/)
-		$wp_admin_path = ABSPATH . 'wp-admin';
-		$wp_includes_path = ABSPATH . 'wp-includes';
-		$theme_dir_path = get_theme_root();
-		$wp_plugin_dir_path = WP_PLUGIN_DIR;
-		
-        $debug_log_file_path = get_option( 'debug_log_manager_file_path' );
-		$process_non_utc_timezones_status = get_option( 'debug_log_manager_process_non_utc_timezones', 'enabled' );
+		if ( 0 === strpos( $message, self::JS_LOG_PREFIX ) ) {
+			return array( 'js', __( 'JavaScript', 'debug-log-manager' ), substr( $message, strlen( self::JS_LOG_PREFIX ) ) );
+		}
 
-		if ( empty( $debug_log_file_path ) || ! is_file( $debug_log_file_path ) || ! is_readable( $debug_log_file_path ) ) {
-			return json_encode( array() );
+		if ( 0 === strpos( $message, self::LEGACY_JS_LOG_PREFIX ) ) {
+			return array( 'js', __( 'JavaScript', 'debug-log-manager' ), substr( $message, strlen( self::LEGACY_JS_LOG_PREFIX ) ) );
+		}
+
+		if ( false !== strpos( $message, 'PHP Fatal' ) || false !== strpos( $message, 'FATAL' ) || false !== strpos( $message, 'E_ERROR' ) ) {
+			return array( 'fatal', __( 'PHP Fatal', 'debug-log-manager' ), str_replace( array( 'PHP Fatal error: ', 'PHP Fatal: ', 'FATAL ', 'E_ERROR: ' ), '', $message ) );
+		}
+
+		if ( false !== strpos( $message, 'PHP Warning' ) || false !== strpos( $message, 'E_WARNING' ) ) {
+			return array( 'warning', __( 'PHP Warning', 'debug-log-manager' ), str_replace( array( 'PHP Warning: ', 'E_WARNING: ' ), '', $message ) );
+		}
+
+		if ( false !== strpos( $message, 'PHP Notice' ) || false !== strpos( $message, 'E_NOTICE' ) ) {
+			return array( 'notice', __( 'PHP Notice', 'debug-log-manager' ), str_replace( array( 'PHP Notice: ', 'E_NOTICE: ' ), '', $message ) );
+		}
+
+		if ( false !== strpos( $message, 'PHP Deprecated' ) ) {
+			return array( 'deprecated', __( 'PHP Deprecated', 'debug-log-manager' ), str_replace( 'PHP Deprecated: ', '', $message ) );
+		}
+
+		if ( false !== strpos( $message, 'PHP Parse' ) || false !== strpos( $message, 'E_PARSE' ) ) {
+			return array( 'parse', __( 'PHP Parse', 'debug-log-manager' ), str_replace( array( 'PHP Parse error: ', 'E_PARSE: ' ), '', $message ) );
+		}
+
+		if ( false !== strpos( $message, 'EXCEPTION:' ) ) {
+			return array( 'exception', __( 'PHP Exception', 'debug-log-manager' ), str_replace( 'EXCEPTION: ', '', $message ) );
+		}
+
+		if ( false !== strpos( $message, 'WordPress database error' ) ) {
+			return array( 'database', __( 'Database', 'debug-log-manager' ), str_replace( 'WordPress database error ', '', $message ) );
+		}
+
+		return array( 'other', __( 'Other', 'debug-log-manager' ), $message );
+
+	}
+
+	/**
+	 * Split a message into its text, stack trace, and the file and line PHP
+	 * appended ("in /path/file.php on line 12" or "in /path/file.php:12").
+	 *
+	 * Works on raw (unescaped) text.
+	 *
+	 * @since 2.6.0
+	 * @param string $details Message without the type prefix.
+	 * @return array With message, stack_trace, file and line keys.
+	 */
+	private function extract_error_location( $details ) {
+
+		$result = array(
+			'message'     => $details,
+			'stack_trace' => '',
+			'file'        => '',
+			'line'        => '',
+		);
+
+		$stack_position = strpos( $details, 'Stack trace:' );
+
+		if ( false !== $stack_position ) {
+			$result['message']     = substr( $details, 0, $stack_position );
+			$result['stack_trace'] = substr( $details, $stack_position + strlen( 'Stack trace:' ) );
+		}
+
+		$message = $result['message'];
+
+		if ( false === strpos( $message, ABSPATH ) ) {
+			$result['message'] = trim( $message );
+			return $result;
+		}
+
+		// PHP appends the location at the end, so use the last " in /".
+		$in_position = strrpos( $message, ' in /' );
+
+		if ( false !== $in_position ) {
+			$location          = trim( substr( $message, $in_position + 4 ) );
+			$result['message'] = substr( $message, 0, $in_position );
+
+			if ( preg_match( '/^(.+?) on line (\d+)/s', $location, $matches ) ) {
+				$result['file'] = $matches[1];
+				$result['line'] = $matches[2];
+			} elseif ( preg_match( '/^(.+):(\d+)$/s', $location, $matches ) ) {
+				$result['file'] = $matches[1];
+				$result['line'] = $matches[2];
+			} else {
+				$result['file'] = $location;
+			}
+		}
+
+		$result['message'] = trim( $result['message'] );
+
+		return $result;
+
+	}
+
+	/**
+	 * Escape log text for HTML output.
+	 *
+	 * Log content is plain text, not HTML. One entity layer is decoded first,
+	 * so text that was entity-encoded when it was written (e.g. "&lt;" from
+	 * sanitize_text_field()) displays as "<". The result is then escaped in
+	 * full, so the decode cannot produce markup. ENT_SUBSTITUTE keeps text
+	 * with invalid UTF-8 instead of returning an empty string.
+	 *
+	 * @since 2.6.0
+	 * @param string $text Raw log text.
+	 * @return string
+	 */
+	private function escape_log_text( $text ) {
+
+		$text = html_entity_decode( $text, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+
+		return htmlspecialchars( $text, ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML5, 'UTF-8' );
+
+	}
+
+	/**
+	 * Get the plugins list once per request.
+	 *
+	 * @since 2.6.0
+	 * @return array
+	 */
+	private function get_plugins_list() {
+
+		if ( ! isset( $this->parse_context['plugins'] ) ) {
+			if ( ! function_exists( 'get_plugins' ) ) {
+				require_once ABSPATH . 'wp-admin/includes/plugin.php';
+			}
+
+			$this->parse_context['plugins'] = get_plugins();
+		}
+
+		return $this->parse_context['plugins'];
+
+	}
+
+	/**
+	 * URL-encode each segment of a relative path.
+	 *
+	 * @since 2.6.0
+	 * @param string $path Relative path.
+	 * @return string
+	 */
+	private function encode_url_path( $path ) {
+
+		return implode( '/', array_map( 'rawurlencode', explode( '/', ltrim( $path, '/' ) ) ) );
+
+	}
+
+	/**
+	 * Build a source link (plugin or theme name).
+	 *
+	 * @since 2.6.0
+	 * @param string $name Plugin or theme name.
+	 * @param string $uri  Plugin or theme URI.
+	 * @return string HTML.
+	 */
+	private function get_source_name_html( $name, $uri ) {
+
+		if ( empty( $uri ) ) {
+			return esc_html( $name );
+		}
+
+		return '<a href="' . esc_url( $uri ) . '" target="_blank" rel="noopener noreferrer" class="error-source-link">' . esc_html( $name ) . '<span class="dashicons dashicons-external offset-up"></span></a>';
+
+	}
+
+	/**
+	 * Build the "source / file / line" HTML appended to an entry.
+	 *
+	 * @since 2.6.0
+	 * @param string $file Absolute file path.
+	 * @param string $line Line number.
+	 * @return string HTML, or empty when the file is not in core, a theme or a plugin.
+	 */
+	private function get_error_source_html( $file, $line ) {
+
+		$file      = wp_normalize_path( $file );
+		$abspath   = wp_normalize_path( ABSPATH );
+		$theme_dir = wp_normalize_path( get_theme_root() );
+		$plugin_dir = wp_normalize_path( WP_PLUGIN_DIR );
+		$line      = ( '' === $line ) ? '' : (string) absint( $line );
+
+		$file_edit_allowed = ! ( defined( 'DISALLOW_FILE_EDIT' ) && DISALLOW_FILE_EDIT );
+		$editor_admin_url  = is_multisite() ? 'network_admin_url' : 'admin_url';
+
+		$source_html = '';
+		$link_url    = '';
+
+		if ( 0 === strpos( $file, $abspath . 'wp-admin/' ) || 0 === strpos( $file, $abspath . 'wp-includes/' ) ) {
+
+			$relative_path = substr( $file, strlen( $abspath ) );
+			$source_html   = esc_html__( 'WordPress core', 'debug-log-manager' );
+			$link_url      = 'https://github.com/WordPress/wordpress-develop/blob/' . rawurlencode( $this->parse_context['wp_version'] ) . '/src/' . $this->encode_url_path( $relative_path ) . ( '' !== $line ? '#L' . $line : '' );
+
+		} elseif ( 0 === strpos( $file, trailingslashit( $theme_dir ) ) ) {
+
+			$relative_path = substr( $file, strlen( trailingslashit( $theme_dir ) ) ); // e.g. twentytwentyfive/functions.php
+			$theme_slug    = strtok( $relative_path, '/' );
+			$file_in_theme = (string) substr( $relative_path, strlen( $theme_slug ) + 1 );
+
+			if ( ! isset( $this->parse_context['themes'][ $theme_slug ] ) ) {
+				$theme = wp_get_theme( $theme_slug );
+				$this->parse_context['themes'][ $theme_slug ] = $theme->exists()
+					? array( 'name' => $theme->get( 'Name' ), 'uri' => $theme->get( 'ThemeURI' ) )
+					: array( 'name' => $theme_slug, 'uri' => '' );
+			}
+
+			$theme_info  = $this->parse_context['themes'][ $theme_slug ];
+			$source_html = esc_html__( 'Theme', 'debug-log-manager' ) . ': ' . $this->get_source_name_html( $theme_info['name'], $theme_info['uri'] );
+
+			if ( $file_edit_allowed && '' !== $file_in_theme ) {
+				$link_url = add_query_arg(
+					array(
+						'file'  => rawurlencode( $file_in_theme ),
+						'theme' => rawurlencode( $theme_slug ),
+					),
+					call_user_func( $editor_admin_url, 'theme-editor.php' )
+				);
+			}
+
+		} elseif ( 0 === strpos( $file, trailingslashit( $plugin_dir ) ) ) {
+
+			$relative_path = substr( $file, strlen( trailingslashit( $plugin_dir ) ) ); // e.g. debug-log-manager/bootstrap.php
+			$plugin_slug   = strtok( $relative_path, '/' );
+			$plugin_file   = '';
+			$plugin_name   = $plugin_slug;
+			$plugin_uri    = '';
+
+			foreach ( $this->get_plugins_list() as $plugin_path_file => $plugin_info ) {
+				if ( 0 === strpos( $plugin_path_file, $plugin_slug . '/' ) || $plugin_path_file === $plugin_slug ) {
+					$plugin_file = $plugin_path_file;
+					$plugin_name = $plugin_info['Name'];
+					$plugin_uri  = $plugin_info['PluginURI'];
+					break;
+				}
+			}
+
+			$source_html = esc_html__( 'Plugin', 'debug-log-manager' ) . ': ' . $this->get_source_name_html( $plugin_name, $plugin_uri );
+
+			if ( $file_edit_allowed && '' !== $plugin_file ) {
+				$link_url = add_query_arg(
+					array(
+						'file'   => rawurlencode( $relative_path ),
+						'plugin' => rawurlencode( $plugin_file ),
+					),
+					call_user_func( $editor_admin_url, 'plugin-editor.php' )
+				);
+			}
+
+		} else {
+			return '';
+		}
+
+		$file_html = esc_html( self::get_display_path( $file ) );
+
+		if ( '' !== $link_url ) {
+			$file_html = '<a href="' . esc_url( $link_url ) . '" target="_blank" rel="noopener noreferrer" class="error-source-link">' . $file_html . '<span class="dashicons dashicons-visibility offset-down"></span></a>';
+		}
+
+		return $source_html . '<br />' . esc_html__( 'File', 'debug-log-manager' ) . ': ' . $file_html . '<br />' . esc_html__( 'Line', 'debug-log-manager' ) . ': ' . esc_html( $line );
+
+	}
+
+	/**
+	 * Parse one raw log entry.
+	 *
+	 * @since 2.6.0
+	 * @param string $raw_entry Raw entry text.
+	 * @return array With timestamp, type and details (HTML) keys.
+	 */
+	private function parse_log_entry( $raw_entry ) {
+
+		$timestamp = '';
+		$message   = $raw_entry;
+
+		if ( preg_match( '/^' . self::TIMESTAMP_REGEX . '\s?(.*)$/s', $raw_entry, $matches ) ) {
+			$timestamp = $matches[1];
+			$message   = $matches[2];
+		}
+
+		list( $type_key, $type_label, $details ) = $this->classify_message( trim( $message ) );
+
+		$details = trim( $details );
+
+		// Browser-submitted text is never parsed for file locations.
+		if ( 'js' === $type_key ) {
+			$location = array(
+				'message'     => $details,
+				'stack_trace' => '',
+				'file'        => '',
+				'line'        => '',
+			);
+		} else {
+			$location = $this->extract_error_location( $details );
+		}
+
+		if ( 'other' === $type_key && '' === $location['stack_trace'] && $this->is_json_structure( $location['message'] ) ) {
+			// For JSON in an error message, originally added via error_log( json_encode( $variable ) ).
+			// Decoded JSON is log text, not trusted HTML.
+			$details_html = '<pre>' . esc_html( print_r( json_decode( $location['message'], true ), true ) ) . '</pre>';
+		} else {
+			$details_html = $this->escape_log_text( $location['message'] );
+		}
+
+		if ( '' !== $location['stack_trace'] ) {
+			$stack_html = $this->escape_log_text( str_replace( ABSPATH, '/', $location['stack_trace'] ) );
+
+			if ( 'fatal' === $type_key ) {
+				// Put each stack frame (#0, #1, ...) on its own line.
+				$formatted = preg_replace( '/(^|\s)#(\d+)\s/', '$1<hr />#$2 ', $stack_html );
+
+				if ( is_string( $formatted ) ) {
+					$stack_html = $formatted;
+				}
+			}
+
+			$details_html .= '<hr />Stack trace:' . $stack_html;
+		}
+
+		if ( '' !== $location['file'] ) {
+			$source_html = $this->get_error_source_html( $location['file'], $location['line'] );
+
+			if ( '' !== $source_html ) {
+				$details_html = '<span class="error-details">' . $details_html . '</span><hr />' . $source_html;
+			}
+		}
+
+		return array(
+			'timestamp' => $timestamp,
+			'type'      => $type_label,
+			'details'   => trim( $details_html ),
+		);
+
+	}
+
+	/**
+	 * Get processed and de-duplicated log entries, newest first.
+	 *
+	 * @since 2.6.0
+	 * @return array List of entries with type, details (HTML) and occurrences.
+	 */
+	public function get_processed_entries_array() {
+
+		$debug_log_file_path = self::get_log_file_path();
+
+		if ( false === $debug_log_file_path || ! is_file( $debug_log_file_path ) || ! is_readable( $debug_log_file_path ) ) {
+			return array();
 		}
 
 		$log_trimmer = new Log_Trimmer();
 		$log_trimmer->maybe_trim_log( $debug_log_file_path );
 
-        // Read only the newest bounded chunk to avoid loading the entire log into memory.
-        $log = $log_trimmer->read_tail_chunk( $debug_log_file_path );
+		// Read only the newest bounded chunk to avoid loading the entire log into memory.
+		$log = $log_trimmer->read_tail_chunk( $debug_log_file_path );
 
 		if ( false === $log || '' === $log ) {
-			return json_encode( array() );
+			return array();
 		}
 
-        // Ignore words between square brackets,
-        // e.g. [DEBUG], [INFO], [WARNING], [ERROR] may come after timestamp [29-Nov-2023 01:30:03 UTC]
-        // This regex will extract DEBUG, INFO, WARNING, ERROR
-        // Prevents log entry with two bracket sets e.g. [timestamp] [someinfo] Details....
-        // from being returned as "No error message specified"
-		$log = preg_replace( "/\\[([a-zA-Z\\s\\-]+)\\]/", '$1', $log );
-
-		$starts_with_opening_bracket = ( '[' === substr( $log, 0, 1 ) );
-
-        $log 	= str_replace( "[\\", "^\\", $log ); // certain error message contains the '[\' string, which will make the following split via explode() to split lines at places in the message it's not supposed to. So, we temporarily replace those with '^\'
-
-        // "[" plus optional whitespace plus a quote must not remain a split point.
-        // explode() below splits on "[", and a space before the quote was used to
-        // isolate a fake JSON entry. The "^" placeholder is restored to "[" later.
-        $protected_log = preg_replace( '/\[\s*"/', '^"', $log );
-        if ( is_string( $protected_log ) ) {
-        	$log = $protected_log;
-        }
-
-        $log 	= str_replace( ":[", ":^", $log ); // certain error message contains the ':[' string, which will make the following split via explode() to split lines at places in the message it's not supposed to. So, we temporarily replace those with '^"'
-
-        $log = str_replace( "[internal function]", "^internal function^", $log );
-
-        // We are splitting the log file not using PHP_EOL to preserve the stack traces for PHP Fatal Errors among other things
-        $lines 	= explode("[", $log);
+		$raw_entries = $this->split_log_entries( $log );
 		unset( $log );
 
-		if ( ! $starts_with_opening_bracket ) {
-			array_shift( $lines );
-		}
+		// Keep the newest 100k entries, newest first.
+		$raw_entries = array_reverse( array_slice( $raw_entries, -100000 ) );
 
-        $prepended_lines = array();
+		$this->parse_context = array(
+			'wp_version' => get_bloginfo( 'version' ),
+			'themes'     => array(),
+		);
 
-        // Pluck out the last 100k entries, the newest entry is last
-        // To pluck out the first 100000 entries, use array_slice( $lines, 0, 100000 )
-        $lines 	= array_slice( $lines, -100000 );
+		// Keyed by a hash of the details, so de-duplication is O(1) per entry.
+		$errors_master_list = array();
 
-        foreach ( $lines as $line ) {
-        	if ( ! empty( $line ) ) {
-        		$timezone_strings_to_replace = array(
-        			'UTC]',
-					'Abidjan]',
-					'Accra]',
-					'Addis_Ababa]',
-					'Algiers]',
-					'Asmara]',
-					'Bamako]',
-					'Bangui]',
-					'Banjul]',
-					'Bissau]',
-					'Blantyre]',
-					'Brazzaville]',
-					'Bujumbura]',
-					'Cairo]',
-					'Casablanca]',
-					'Ceuta]',
-					'Conakry]',
-					'Dakar]',
-					'Dar_es_Salaam]',
-					'Djibouti]',
-					'Douala]',
-					'El_Aaiun]',
-					'Freetown]',
-					'Gaborone]',
-					'Harare]',
-					'Johannesburg]',
-					'Juba]',
-					'Kampala]',
-					'Khartoum]',
-					'Kigali]',
-					'Kinshasa]',
-					'Lagos]',
-					'Libreville]',
-					'Lome]',
-					'Luanda]',
-					'Lubumbashi]',
-					'Lusaka]',
-					'Malabo]',
-					'Maputo]',
-					'Maseru]',
-					'Mbabane]',
-					'Mogadishu]',
-					'Monrovia]',
-					'Nairobi]',
-					'Ndjamena]',
-					'Niamey]',
-					'Nouakchott]',
-					'Ouagadougou]',
-					'Porto-Novo]',
-					'Sao_Tome]',
-					'Tripoli]',
-					'Tunis]',
-					'Windhoek]',
-					'Adak]',
-					'Anchorage]',
-					'Anguilla]',
-					'Antigua]',
-					'Araguaina]',
-					'Argentina/Buenos_Aires]',
-					'Argentina/Catamarca]',
-					'Argentina/Cordoba]',
-					'Argentina/Jujuy]',
-					'Argentina/La_Rioja]',
-					'Argentina/Mendoza]',
-					'Argentina/Rio_Gallegos]',
-					'Argentina/Salta]',
-					'Argentina/San_Juan]',
-					'Argentina/San_Luis]',
-					'Argentina/Tucuman]',
-					'Argentina/Ushuaia]',
-					'Aruba]',
-					'Asuncion]',
-					'Atikokan]',
-					'Bahia]',
-					'Bahia_Banderas]',
-					'Barbados]',
-					'Belem]',
-					'Belize]',
-					'Blanc-Sablon]',
-					'Boa_Vista]',
-					'Bogota]',
-					'Boise]',
-					'Cambridge_Bay]',
-					'Campo_Grande]',
-					'Cancun]',
-					'Caracas]',
-					'Cayenne]',
-					'Cayman]',
-					'Chicago]',
-					'Chihuahua]',
-					'Ciudad_Juarez]',
-					'Costa_Rica]',
-					'Coyhaique]',
-					'Creston]',
-					'Cuiaba]',
-					'Curacao]',
-					'Danmarkshavn]',
-					'Dawson]',
-					'Dawson_Creek]',
-					'Denver]',
-					'Detroit]',
-					'Dominica]',
-					'Edmonton]',
-					'Eirunepe]',
-					'El_Salvador]',
-					'Fort_Nelson]',
-					'Fortaleza]',
-					'Glace_Bay]',
-					'Goose_Bay]',
-					'Grand_Turk]',
-					'Grenada]',
-					'Guadeloupe]',
-					'Guatemala]',
-					'Guayaquil]',
-					'Guyana]',
-					'Halifax]',
-					'Havana]',
-					'Hermosillo]',
-					'Indiana/Indianapolis]',
-					'Indiana/Knox]',
-					'Indiana/Marengo]',
-					'Indiana/Petersburg]',
-					'Indiana/Tell_City]',
-					'Indiana/Vevay]',
-					'Indiana/Vincennes]',
-					'Indiana/Winamac]',
-					'Inuvik]',
-					'Iqaluit]',
-					'Jamaica]',
-					'Juneau]',
-					'Kentucky/Louisville]',
-					'Kentucky/Monticello]',
-					'Kralendijk]',
-					'La_Paz]',
-					'Lima]',
-					'Los_Angeles]',
-					'Lower_Princes]',
-					'Maceio]',
-					'Managua]',
-					'Manaus]',
-					'Marigot]',
-					'Martinique]',
-					'Matamoros]',
-					'Mazatlan]',
-					'Menominee]',
-					'Merida]',
-					'Metlakatla]',
-					'Mexico_City]',
-					'Miquelon]',
-					'Moncton]',
-					'Monterrey]',
-					'Montevideo]',
-					'Montserrat]',
-					'Nassau]',
-					'New_York]',
-					'Nome]',
-					'Noronha]',
-					'North_Dakota/Beulah]',
-					'North_Dakota/Center]',
-					'North_Dakota/New_Salem]',
-					'Nuuk]',
-					'Ojinaga]',
-					'Panama]',
-					'Paramaribo]',
-					'Phoenix]',
-					'Port-au-Prince]',
-					'Port_of_Spain]',
-					'Porto_Velho]',
-					'Puerto_Rico]',
-					'Punta_Arenas]',
-					'Rankin_Inlet]',
-					'Recife]',
-					'Regina]',
-					'Resolute]',
-					'Rio_Branco]',
-					'Santarem]',
-					'Santiago]',
-					'Santo_Domingo]',
-					'Sao_Paulo]',
-					'Scoresbysund]',
-					'Sitka]',
-					'St_Barthelemy]',
-					'St_Johns]',
-					'St_Kitts]',
-					'St_Lucia]',
-					'St_Thomas]',
-					'St_Vincent]',
-					'Swift_Current]',
-					'Tegucigalpa]',
-					'Thule]',
-					'Tijuana]',
-					'Toronto]',
-					'Tortola]',
-					'Vancouver]',
-					'Whitehorse]',
-					'Winnipeg]',
-					'Yakutat]',
-					'Casey]',
-					'Davis]',
-					'DumontDUrville]',
-					'Macquarie]',
-					'Mawson]',
-					'McMurdo]',
-					'Palmer]',
-					'Rothera]',
-					'Syowa]',
-					'Troll]',
-					'Vostok]',
-					'Longyearbyen]',
-					'Aden]',
-					'Almaty]',
-					'Amman]',
-					'Anadyr]',
-					'Aqtau]',
-					'Aqtobe]',
-					'Ashgabat]',
-					'Atyrau]',
-					'Baghdad]',
-					'Bahrain]',
-					'Baku]',
-					'Bangkok]',
-					'Barnaul]',
-					'Beirut]',
-					'Bishkek]',
-					'Brunei]',
-					'Chita]',
-					'Colombo]',
-					'Damascus]',
-					'Dhaka]',
-					'Dili]',
-					'Dubai]',
-					'Dushanbe]',
-					'Famagusta]',
-					'Gaza]',
-					'Hebron]',
-					'Ho_Chi_Minh]',
-					'Hong_Kong]',
-					'Hovd]',
-					'Irkutsk]',
-					'Jakarta]',
-					'Jayapura]',
-					'Jerusalem]',
-					'Kabul]',
-					'Kamchatka]',
-					'Karachi]',
-					'Kathmandu]',
-					'Khandyga]',
-					'Kolkata]',
-					'Krasnoyarsk]',
-					'Kuala_Lumpur]',
-					'Kuching]',
-					'Kuwait]',
-					'Macau]',
-					'Magadan]',
-					'Makassar]',
-					'Manila]',
-					'Muscat]',
-					'Nicosia]',
-					'Novokuznetsk]',
-					'Novosibirsk]',
-					'Omsk]',
-					'Oral]',
-					'Phnom_Penh]',
-					'Pontianak]',
-					'Pyongyang]',
-					'Qatar]',
-					'Qostanay]',
-					'Qyzylorda]',
-					'Riyadh]',
-					'Sakhalin]',
-					'Samarkand]',
-					'Seoul]',
-					'Shanghai]',
-					'Singapore]',
-					'Srednekolymsk]',
-					'Taipei]',
-					'Tashkent]',
-					'Tbilisi]',
-					'Tehran]',
-					'Thimphu]',
-					'Tokyo]',
-					'Tomsk]',
-					'Ulaanbaatar]',
-					'Urumqi]',
-					'Ust-Nera]',
-					'Vientiane]',
-					'Vladivostok]',
-					'Yakutsk]',
-					'Yangon]',
-					'Yekaterinburg]',
-					'Yerevan]',
-					'Atlantic/Azores]',
-					'Atlantic/Bermuda]',
-					'Atlantic/Canary]',
-					'Atlantic/Cape_Verde]',
-					'Atlantic/Faroe]',
-					'Atlantic/Madeira]',
-					'Atlantic/Reykjavik]',
-					'Atlantic/South_Georgia]',
-					'Atlantic/St_Helena]',
-					'Atlantic/Stanley]',
-					'Australia/Adelaide]',
-					'Australia/Brisbane]',
-					'Australia/Broken_Hill]',
-					'Australia/Darwin]',
-					'Australia/Eucla]',
-					'Australia/Hobart]',
-					'Australia/Lindeman]',
-					'Australia/Lord_Howe]',
-					'Australia/Melbourne]',
-					'Australia/Perth]',
-					'Australia/Sydney]',
-					'Amsterdam]',
-					'Andorra]',
-					'Astrakhan]',
-					'Athens]',
-					'Belgrade]',
-					'Berlin]',
-					'Bratislava]',
-					'Brussels]',
-					'Bucharest]',
-					'Budapest]',
-					'Busingen]',
-					'Chisinau]',
-					'Copenhagen]',
-					'Dublin]',
-					'Gibraltar]',
-					'Guernsey]',
-					'Helsinki]',
-					'Isle_of_Man]',
-					'Istanbul]',
-					'Jersey]',
-					'Kaliningrad]',
-					'Kirov]',
-					'Kyiv]',
-					'Lisbon]',
-					'Ljubljana]',
-					'London]',
-					'Luxembourg]',
-					'Madrid]',
-					'Malta]',
-					'Mariehamn]',
-					'Minsk]',
-					'Monaco]',
-					'Moscow]',
-					'Oslo]',
-					'Paris]',
-					'Podgorica]',
-					'Prague]',
-					'Riga]',
-					'Rome]',
-					'Samara]',
-					'San_Marino]',
-					'Sarajevo]',
-					'Saratov]',
-					'Simferopol]',
-					'Skopje]',
-					'Sofia]',
-					'Stockholm]',
-					'Tallinn]',
-					'Tirane]',
-					'Ulyanovsk]',
-					'Vaduz]',
-					'Vatican]',
-					'Vienna]',
-					'Vilnius]',
-					'Volgograd]',
-					'Warsaw]',
-					'Zagreb]',
-					'Zurich]',
-					'Antananarivo]',
-					'Chagos]',
-					'Christmas]',
-					'Cocos]',
-					'Comoro]',
-					'Kerguelen]',
-					'Mahe]',
-					'Maldives]',
-					'Mauritius]',
-					'Mayotte]',
-					'Reunion]',
-					'Apia]',
-					'Auckland]',
-					'Bougainville]',
-					'Chatham]',
-					'Chuuk]',
-					'Easter]',
-					'Efate]',
-					'Fakaofo]',
-					'Fiji]',
-					'Funafuti]',
-					'Galapagos]',
-					'Gambier]',
-					'Guadalcanal]',
-					'Guam]',
-					'Honolulu]',
-					'Kanton]',
-					'Kiritimati]',
-					'Kosrae]',
-					'Kwajalein]',
-					'Majuro]',
-					'Marquesas]',
-					'Midway]',
-					'Nauru]',
-					'Niue]',
-					'Norfolk]',
-					'Noumea]',
-					'Pago_Pago]',
-					'Palau]',
-					'Pitcairn]',
-					'Pohnpei]',
-					'Port_Moresby]',
-					'Rarotonga]',
-					'Saipan]',
-					'Tahiti]',
-					'Tarawa]',
-					'Tongatapu]',
-					'Wake]',
-					'Wallis]',
-        		);
-        		$timezone_replacement_strings = array(
-        			'UTC]@@@',
-					'Abidjan]@@@',
-					'Accra]@@@',
-					'Addis_Ababa]@@@',
-					'Algiers]@@@',
-					'Asmara]@@@',
-					'Bamako]@@@',
-					'Bangui]@@@',
-					'Banjul]@@@',
-					'Bissau]@@@',
-					'Blantyre]@@@',
-					'Brazzaville]@@@',
-					'Bujumbura]@@@',
-					'Cairo]@@@',
-					'Casablanca]@@@',
-					'Ceuta]@@@',
-					'Conakry]@@@',
-					'Dakar]@@@',
-					'Dar_es_Salaam]@@@',
-					'Djibouti]@@@',
-					'Douala]@@@',
-					'El_Aaiun]@@@',
-					'Freetown]@@@',
-					'Gaborone]@@@',
-					'Harare]@@@',
-					'Johannesburg]@@@',
-					'Juba]@@@',
-					'Kampala]@@@',
-					'Khartoum]@@@',
-					'Kigali]@@@',
-					'Kinshasa]@@@',
-					'Lagos]@@@',
-					'Libreville]@@@',
-					'Lome]@@@',
-					'Luanda]@@@',
-					'Lubumbashi]@@@',
-					'Lusaka]@@@',
-					'Malabo]@@@',
-					'Maputo]@@@',
-					'Maseru]@@@',
-					'Mbabane]@@@',
-					'Mogadishu]@@@',
-					'Monrovia]@@@',
-					'Nairobi]@@@',
-					'Ndjamena]@@@',
-					'Niamey]@@@',
-					'Nouakchott]@@@',
-					'Ouagadougou]@@@',
-					'Porto-Novo]@@@',
-					'Sao_Tome]@@@',
-					'Tripoli]@@@',
-					'Tunis]@@@',
-					'Windhoek]@@@',
-					'Adak]@@@',
-					'Anchorage]@@@',
-					'Anguilla]@@@',
-					'Antigua]@@@',
-					'Araguaina]@@@',
-					'Argentina/Buenos_Aires]@@@',
-					'Argentina/Catamarca]@@@',
-					'Argentina/Cordoba]@@@',
-					'Argentina/Jujuy]@@@',
-					'Argentina/La_Rioja]@@@',
-					'Argentina/Mendoza]@@@',
-					'Argentina/Rio_Gallegos]@@@',
-					'Argentina/Salta]@@@',
-					'Argentina/San_Juan]@@@',
-					'Argentina/San_Luis]@@@',
-					'Argentina/Tucuman]@@@',
-					'Argentina/Ushuaia]@@@',
-					'Aruba]@@@',
-					'Asuncion]@@@',
-					'Atikokan]@@@',
-					'Bahia]@@@',
-					'Bahia_Banderas]@@@',
-					'Barbados]@@@',
-					'Belem]@@@',
-					'Belize]@@@',
-					'Blanc-Sablon]@@@',
-					'Boa_Vista]@@@',
-					'Bogota]@@@',
-					'Boise]@@@',
-					'Cambridge_Bay]@@@',
-					'Campo_Grande]@@@',
-					'Cancun]@@@',
-					'Caracas]@@@',
-					'Cayenne]@@@',
-					'Cayman]@@@',
-					'Chicago]@@@',
-					'Chihuahua]@@@',
-					'Ciudad_Juarez]@@@',
-					'Costa_Rica]@@@',
-					'Coyhaique]@@@',
-					'Creston]@@@',
-					'Cuiaba]@@@',
-					'Curacao]@@@',
-					'Danmarkshavn]@@@',
-					'Dawson]@@@',
-					'Dawson_Creek]@@@',
-					'Denver]@@@',
-					'Detroit]@@@',
-					'Dominica]@@@',
-					'Edmonton]@@@',
-					'Eirunepe]@@@',
-					'El_Salvador]@@@',
-					'Fort_Nelson]@@@',
-					'Fortaleza]@@@',
-					'Glace_Bay]@@@',
-					'Goose_Bay]@@@',
-					'Grand_Turk]@@@',
-					'Grenada]@@@',
-					'Guadeloupe]@@@',
-					'Guatemala]@@@',
-					'Guayaquil]@@@',
-					'Guyana]@@@',
-					'Halifax]@@@',
-					'Havana]@@@',
-					'Hermosillo]@@@',
-					'Indiana/Indianapolis]@@@',
-					'Indiana/Knox]@@@',
-					'Indiana/Marengo]@@@',
-					'Indiana/Petersburg]@@@',
-					'Indiana/Tell_City]@@@',
-					'Indiana/Vevay]@@@',
-					'Indiana/Vincennes]@@@',
-					'Indiana/Winamac]@@@',
-					'Inuvik]@@@',
-					'Iqaluit]@@@',
-					'Jamaica]@@@',
-					'Juneau]@@@',
-					'Kentucky/Louisville]@@@',
-					'Kentucky/Monticello]@@@',
-					'Kralendijk]@@@',
-					'La_Paz]@@@',
-					'Lima]@@@',
-					'Los_Angeles]@@@',
-					'Lower_Princes]@@@',
-					'Maceio]@@@',
-					'Managua]@@@',
-					'Manaus]@@@',
-					'Marigot]@@@',
-					'Martinique]@@@',
-					'Matamoros]@@@',
-					'Mazatlan]@@@',
-					'Menominee]@@@',
-					'Merida]@@@',
-					'Metlakatla]@@@',
-					'Mexico_City]@@@',
-					'Miquelon]@@@',
-					'Moncton]@@@',
-					'Monterrey]@@@',
-					'Montevideo]@@@',
-					'Montserrat]@@@',
-					'Nassau]@@@',
-					'New_York]@@@',
-					'Nome]@@@',
-					'Noronha]@@@',
-					'North_Dakota/Beulah]@@@',
-					'North_Dakota/Center]@@@',
-					'North_Dakota/New_Salem]@@@',
-					'Nuuk]@@@',
-					'Ojinaga]@@@',
-					'Panama]@@@',
-					'Paramaribo]@@@',
-					'Phoenix]@@@',
-					'Port-au-Prince]@@@',
-					'Port_of_Spain]@@@',
-					'Porto_Velho]@@@',
-					'Puerto_Rico]@@@',
-					'Punta_Arenas]@@@',
-					'Rankin_Inlet]@@@',
-					'Recife]@@@',
-					'Regina]@@@',
-					'Resolute]@@@',
-					'Rio_Branco]@@@',
-					'Santarem]@@@',
-					'Santiago]@@@',
-					'Santo_Domingo]@@@',
-					'Sao_Paulo]@@@',
-					'Scoresbysund]@@@',
-					'Sitka]@@@',
-					'St_Barthelemy]@@@',
-					'St_Johns]@@@',
-					'St_Kitts]@@@',
-					'St_Lucia]@@@',
-					'St_Thomas]@@@',
-					'St_Vincent]@@@',
-					'Swift_Current]@@@',
-					'Tegucigalpa]@@@',
-					'Thule]@@@',
-					'Tijuana]@@@',
-					'Toronto]@@@',
-					'Tortola]@@@',
-					'Vancouver]@@@',
-					'Whitehorse]@@@',
-					'Winnipeg]@@@',
-					'Yakutat]@@@',
-					'Casey]@@@',
-					'Davis]@@@',
-					'DumontDUrville]@@@',
-					'Macquarie]@@@',
-					'Mawson]@@@',
-					'McMurdo]@@@',
-					'Palmer]@@@',
-					'Rothera]@@@',
-					'Syowa]@@@',
-					'Troll]@@@',
-					'Vostok]@@@',
-					'Longyearbyen]@@@',
-					'Aden]@@@',
-					'Almaty]@@@',
-					'Amman]@@@',
-					'Anadyr]@@@',
-					'Aqtau]@@@',
-					'Aqtobe]@@@',
-					'Ashgabat]@@@',
-					'Atyrau]@@@',
-					'Baghdad]@@@',
-					'Bahrain]@@@',
-					'Baku]@@@',
-					'Bangkok]@@@',
-					'Barnaul]@@@',
-					'Beirut]@@@',
-					'Bishkek]@@@',
-					'Brunei]@@@',
-					'Chita]@@@',
-					'Colombo]@@@',
-					'Damascus]@@@',
-					'Dhaka]@@@',
-					'Dili]@@@',
-					'Dubai]@@@',
-					'Dushanbe]@@@',
-					'Famagusta]@@@',
-					'Gaza]@@@',
-					'Hebron]@@@',
-					'Ho_Chi_Minh]@@@',
-					'Hong_Kong]@@@',
-					'Hovd]@@@',
-					'Irkutsk]@@@',
-					'Jakarta]@@@',
-					'Jayapura]@@@',
-					'Jerusalem]@@@',
-					'Kabul]@@@',
-					'Kamchatka]@@@',
-					'Karachi]@@@',
-					'Kathmandu]@@@',
-					'Khandyga]@@@',
-					'Kolkata]@@@',
-					'Krasnoyarsk]@@@',
-					'Kuala_Lumpur]@@@',
-					'Kuching]@@@',
-					'Kuwait]@@@',
-					'Macau]@@@',
-					'Magadan]@@@',
-					'Makassar]@@@',
-					'Manila]@@@',
-					'Muscat]@@@',
-					'Nicosia]@@@',
-					'Novokuznetsk]@@@',
-					'Novosibirsk]@@@',
-					'Omsk]@@@',
-					'Oral]@@@',
-					'Phnom_Penh]@@@',
-					'Pontianak]@@@',
-					'Pyongyang]@@@',
-					'Qatar]@@@',
-					'Qostanay]@@@',
-					'Qyzylorda]@@@',
-					'Riyadh]@@@',
-					'Sakhalin]@@@',
-					'Samarkand]@@@',
-					'Seoul]@@@',
-					'Shanghai]@@@',
-					'Singapore]@@@',
-					'Srednekolymsk]@@@',
-					'Taipei]@@@',
-					'Tashkent]@@@',
-					'Tbilisi]@@@',
-					'Tehran]@@@',
-					'Thimphu]@@@',
-					'Tokyo]@@@',
-					'Tomsk]@@@',
-					'Ulaanbaatar]@@@',
-					'Urumqi]@@@',
-					'Ust-Nera]@@@',
-					'Vientiane]@@@',
-					'Vladivostok]@@@',
-					'Yakutsk]@@@',
-					'Yangon]@@@',
-					'Yekaterinburg]@@@',
-					'Yerevan]@@@',
-					'Atlantic/Azores]@@@',
-					'Atlantic/Bermuda]@@@',
-					'Atlantic/Canary]@@@',
-					'Atlantic/Cape_Verde]@@@',
-					'Atlantic/Faroe]@@@',
-					'Atlantic/Madeira]@@@',
-					'Atlantic/Reykjavik]@@@',
-					'Atlantic/South_Georgia]@@@',
-					'Atlantic/St_Helena]@@@',
-					'Atlantic/Stanley]@@@',
-					'Australia/Adelaide]@@@',
-					'Australia/Brisbane]@@@',
-					'Australia/Broken_Hill]@@@',
-					'Australia/Darwin]@@@',
-					'Australia/Eucla]@@@',
-					'Australia/Hobart]@@@',
-					'Australia/Lindeman]@@@',
-					'Australia/Lord_Howe]@@@',
-					'Australia/Melbourne]@@@',
-					'Australia/Perth]@@@',
-					'Australia/Sydney]@@@',
-					'Amsterdam]@@@',
-					'Andorra]@@@',
-					'Astrakhan]@@@',
-					'Athens]@@@',
-					'Belgrade]@@@',
-					'Berlin]@@@',
-					'Bratislava]@@@',
-					'Brussels]@@@',
-					'Bucharest]@@@',
-					'Budapest]@@@',
-					'Busingen]@@@',
-					'Chisinau]@@@',
-					'Copenhagen]@@@',
-					'Dublin]@@@',
-					'Gibraltar]@@@',
-					'Guernsey]@@@',
-					'Helsinki]@@@',
-					'Isle_of_Man]@@@',
-					'Istanbul]@@@',
-					'Jersey]@@@',
-					'Kaliningrad]@@@',
-					'Kirov]@@@',
-					'Kyiv]@@@',
-					'Lisbon]@@@',
-					'Ljubljana]@@@',
-					'London]@@@',
-					'Luxembourg]@@@',
-					'Madrid]@@@',
-					'Malta]@@@',
-					'Mariehamn]@@@',
-					'Minsk]@@@',
-					'Monaco]@@@',
-					'Moscow]@@@',
-					'Oslo]@@@',
-					'Paris]@@@',
-					'Podgorica]@@@',
-					'Prague]@@@',
-					'Riga]@@@',
-					'Rome]@@@',
-					'Samara]@@@',
-					'San_Marino]@@@',
-					'Sarajevo]@@@',
-					'Saratov]@@@',
-					'Simferopol]@@@',
-					'Skopje]@@@',
-					'Sofia]@@@',
-					'Stockholm]@@@',
-					'Tallinn]@@@',
-					'Tirane]@@@',
-					'Ulyanovsk]@@@',
-					'Vaduz]@@@',
-					'Vatican]@@@',
-					'Vienna]@@@',
-					'Vilnius]@@@',
-					'Volgograd]@@@',
-					'Warsaw]@@@',
-					'Zagreb]@@@',
-					'Zurich]@@@',
-					'Antananarivo]@@@',
-					'Chagos]@@@',
-					'Christmas]@@@',
-					'Cocos]@@@',
-					'Comoro]@@@',
-					'Kerguelen]@@@',
-					'Mahe]@@@',
-					'Maldives]@@@',
-					'Mauritius]@@@',
-					'Mayotte]@@@',
-					'Reunion]@@@',
-					'Apia]@@@',
-					'Auckland]@@@',
-					'Bougainville]@@@',
-					'Chatham]@@@',
-					'Chuuk]@@@',
-					'Easter]@@@',
-					'Efate]@@@',
-					'Fakaofo]@@@',
-					'Fiji]@@@',
-					'Funafuti]@@@',
-					'Galapagos]@@@',
-					'Gambier]@@@',
-					'Guadalcanal]@@@',
-					'Guam]@@@',
-					'Honolulu]@@@',
-					'Kanton]@@@',
-					'Kiritimati]@@@',
-					'Kosrae]@@@',
-					'Kwajalein]@@@',
-					'Majuro]@@@',
-					'Marquesas]@@@',
-					'Midway]@@@',
-					'Nauru]@@@',
-					'Niue]@@@',
-					'Norfolk]@@@',
-					'Noumea]@@@',
-					'Pago_Pago]@@@',
-					'Palau]@@@',
-					'Pitcairn]@@@',
-					'Pohnpei]@@@',
-					'Port_Moresby]@@@',
-					'Rarotonga]@@@',
-					'Saipan]@@@',
-					'Tahiti]@@@',
-					'Tarawa]@@@',
-					'Tongatapu]@@@',
-					'Wake]@@@',
-					'Wallis]@@@',
-        		);
-				if ( 'enabled' == $process_non_utc_timezones_status ) {
-	        		$line 		= str_replace( $timezone_strings_to_replace, $timezone_replacement_strings, $line ); // add '@@@' as marker/separator after time stamp
-				} else {
-	        		$line 		= str_replace( 'UTC]', 'UTC]@@@', $line ); // add '@@@' as marker/separator after time stamp
-				}
+		foreach ( $raw_entries as $raw_entry ) {
+			$entry = $this->parse_log_entry( $raw_entry );
+			$key   = md5( $entry['details'] );
 
-        		$line 			= str_replace( "^\\", "[\\", $line ); // reverse the temporary replacement of '[\' with '^\'
-        		$line 			= str_replace( "^\"", "[\"", $line ); // reverse the temporary replacement of '["' with '^"'
-        		$line 			= str_replace( ":^", ":[", $line ); // reverse the temporary replacement of '[]' with '$#'
-        		$line 			= str_replace( "^internal function^", "[internal function]", $line );
-
-        		// Log content is plain text, not HTML. Escape it here, before any
-        		// markup of our own is added, so nothing in the log can become a tag.
-        		// wp_kses() would rebuild a tag written as "< a ...>" (whitespace
-        		// after "<"). One entity layer is decoded first, so text that was
-        		// entity-encoded when it was written (e.g. "&lt;" from
-        		// sanitize_text_field()) displays as "<". The result is then escaped
-        		// in full, so the decode cannot produce markup. ENT_HTML5 encodes "'"
-        		// as "&apos;", which has no "#" for the stack trace split below to
-        		// break apart. ENT_SUBSTITUTE keeps a line with invalid UTF-8
-        		// instead of returning an empty string.
-        		$line 			= html_entity_decode( $line, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
-        		$line 			= htmlspecialchars( $line, ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML5, 'UTF-8' );
-
-        		$line 			= str_replace( "Stack trace:", "<hr />Stack trace:", $line ); // add line break for stack trace section
-				if ( strpos( $line, 'PHP Fatal' ) !== false ) {
-	        		$line 		= str_replace( "#", "<hr />#", $line ); // add line break on PHP Fatal error's stack trace lines
-	        	}
-        		$line 			= str_replace( "Argument <hr />#", "Argument #", $line ); // remove hr on certain error message
-        		$line 			= str_replace( "parameter <hr />#", "parameter #", $line ); // remove hr on certain error message
-        		$line 			= str_replace( "the <hr />#", "the #", $line ); // remove hr on certain error message
-	        	$prepended_line 	= '[' . $line; // Put back the missing '[' after explode operation
-	        	$prepended_lines[] 	= $prepended_line;
-        	}
-        }
-
-        // Reverse the order of the entries, so the newest entry is first
-        $latest_lines 	= array_reverse( $prepended_lines );
-
-        // Will hold error details types
-        $errors_master_list = array();
-
-		foreach( $latest_lines as $line ) {
-			// $line was escaped above. Do not run it through wp_kses here: kses
-			// treats "< a" as a tag and would turn log text back into markup.
-
-			if ( false !== strpos( $line, '@@@' ) ) {
-				$line = explode("@@@ ", trim( $line ) ); // split the line using the '@@@' marker/separator defined earlier. '@@@' will be deleted by explode().
-			}
-
-			if ( is_array( $line ) && isset( $line[0] ) ) {
-				$timestamp = str_replace( [ "[", "]" ], "", $line[0] );
+			if ( isset( $errors_master_list[ $key ] ) ) {
+				$errors_master_list[ $key ]['occurrences'][] = $entry['timestamp'];
 			} else {
-				$timestamp = '';
-			}
-
-			$wp_version = get_bloginfo( 'version' );
-
-			// Initialize error-related variables
-			$error = '';
-			$error_source = '';
-			$error_source_key = '';
-			$error_file = '';
-			$error_file_path = '';
-			$error_file_line = '';
-			$error_file_directory = '';
-			$error_source_plugin_path_file = '';
-			$error_source_plugin_name = '';
-			$error_source_plugin_uri = '';
-			$error_source_theme_dir = '';
-			$error_source_theme_name = '';
-			$error_source_theme_uri = '';
-
-			if ( is_array( $line ) && isset( $line[1] ) ) {
-				$error = $line[1];
-
-				// Check if there is a file path to pluck out of the error line
-				if ( false !== strpos( $error, ABSPATH ) ) {
-
-					// Separata file path and error line from error message
-
-					// Handling for PHP Fatal errors with stack trace included
-					if ( false !== strpos( $error, 'Stack trace:' ) ) {
-						$error_parts = explode( 'Stack trace:', $error );
-						$error_message = str_replace( '<hr />', '', $error_parts[0] );
-						if ( isset( $error_parts[1] ) ) {
-							$error_stack_trace = ' ' . $error_parts[1];
-						}
-
-						$error_message_parts = explode( ' in /', $error_message );
-
-						// Reconstruct the error details without error file path and line info
-						$error = $error_message_parts[0] . '<hr />Stack trace:' . $error_stack_trace;
-						// Shorten the file path in the error details
-						$error = str_replace( ABSPATH, '/', $error );
-						if ( isset( $error_message_parts[1] ) ) {
-							$error_file = '/' . $error_message_parts[1];
-							$error_file_info = explode ( ':', $error_file );
-							$error_file_path = $error_file_info[0];
-							if ( array_key_exists('1', $error_file_info) ) {
-								$error_file_line = $error_file_info[1];
-							}
-						}
-					} else {
-						$error_message_parts = explode( ' in /', $error );
-
-						$error = $error_message_parts[0];
-						if ( isset( $error_message_parts[1] ) ) {
-							$error_file = '/' . $error_message_parts[1];
-
-							$error_file_info = explode ( ' on line ', $error_file );
-							$error_file_path = $error_file_info[0];
-							if ( array_key_exists('1', $error_file_info) ) {
-								$error_file_line = $error_file_info[1];
-							}
-						}
-					}
-
-					// Define whether source of error is WP Core, Theme, Plugin or Other
-
-					if ( ( false !== strpos( $error_file_path, $wp_admin_path ) ) ||
-						   ( false !== strpos( $error_file_path, $wp_includes_path ) ) ) {
-						$error_source_key = 'core';
-						$error_source = __( 'WordPress core', 'debug-log-manager' );
-						$error_file_path_for_url = str_replace( ABSPATH, '', $error_file_path );
-						$error_file_path = str_replace( array( $wp_admin_path, $wp_includes_path ), '', $error_file_path ); // e.g. /post.php
-						$error_file_path_final = str_replace( ABSPATH, '/', $wp_admin_path ) . str_replace( array( $wp_admin_path, $wp_includes_path ), '/', $error_file_path ); // e.g. /post.php
-					} elseif ( ( false !== strpos( $error_file_path, $theme_dir_path ) ) ) {
-						$error_source_key = 'theme';
-						$error_source = __( 'Theme', 'debug-log-manager' );
-						$error_file_path = str_replace( $theme_dir_path, '', $error_file_path ); // e.g. /twentytwentyfive/functions.php
-						$error_file_path_final = str_replace( ABSPATH, '/', $theme_dir_path ) . str_replace( $theme_dir_path, '', $error_file_path ); // e.g. /wp-content/themes/twentytwentyfive/functions.php
-					} elseif ( ( false !== strpos( $error_file_path, $wp_plugin_dir_path ) ) ) {
-						$error_source_key = 'plugin';
-						$error_source = __( 'Plugin', 'debug-log-manager' );
-						$error_file_path = str_replace( $wp_plugin_dir_path, '', $error_file_path ); // e.g. /debug-log-manager/bootstrap.php
-						$error_file_path_final = str_replace( ABSPATH, '/', $wp_plugin_dir_path ) . str_replace( $wp_plugin_dir_path, '', $error_file_path ); // e.g. /wp-content/plugins/debug-log-manager/bootstrap.php
-					} else {
-						$error_source_key = '';
-						$error_source = '';
-						$error_file_path = '';
-						$error_file_path_final = '';
-					}
-
-					// Get plugin/theme directory slug of error file when error source is plugin or theme.
-
-					if ( in_array( $error_source_key, array( 'plugin', 'theme' ), true ) && ! empty( $error_file_path ) ) {
-						$relative_path = ltrim( $error_file_path, '/' );
-						$error_file_directory = strtok( $relative_path, '/' );
-					}
-
-					// Get plugin name.
-
-					if ( 'plugin' === $error_source_key && ! empty( $error_file_directory ) ) {
-						$plugins = get_plugins();
-						foreach ( $plugins as $plugin_path_file => $plugin_info ) {
-							if ( 0 === strpos( $plugin_path_file, $error_file_directory . '/' ) || $plugin_path_file === $error_file_directory . '.php' ) {
-								$error_source_plugin_path_file = $plugin_path_file;
-								$error_source_plugin_name = $plugin_info['Name'];
-								$error_source_plugin_uri = $plugin_info['PluginURI'];
-								break;
-							}
-						}
-						if ( empty( $error_source_plugin_name ) ) {
-							$error_source_plugin_name = $error_file_directory;
-						}
-					}
-
-					// Get theme name.
-
-					if ( 'theme' === $error_source_key && ! empty( $error_file_directory ) ) {
-						$theme = wp_get_theme( $error_file_directory );
-						if ( $theme->exists() ) {
-							$error_source_theme_dir = $error_file_directory;
-							$error_source_theme_name = $theme->get( 'Name' );
-							$error_source_theme_uri = $theme->get( 'ThemeURI' );
-						} else {
-							$error_source_theme_dir = $error_file_directory;
-							$error_source_theme_name = $error_file_directory;
-						}
-					}
-
-				}
-
-			} else {
-
-				// $error = __( 'No error message specified...', 'debug-log-manager' );
-				$error = $line; // Raw log entry
-	
-			}
-			
-			// Stopgap measure to prevent fatal error in strpos() beneath, which expects $error to be a string
-			if ( is_array( $error ) ) {
-				$error = maybe_serialize( $error );
-			}
-			
-			if ( false !== strpos( $error, '[DLM JS]' ) ) {
-				$error_type 	= __( 'JavaScript', 'debug-log-manager' );
-				$error_details 	= str_replace( '[DLM JS] ', '', $error );
-			} elseif ( false !== strpos( $error, 'JavaScript Error' ) ) {
-				$error_type 	= __( 'JavaScript', 'debug-log-manager' );
-				$error_details 	= str_replace( 'JavaScript Error: ', '', $error );
-			} elseif ( ( false !== strpos( $error, 'PHP Fatal' ) ) 
-				|| ( false !== strpos( $error, 'FATAL' ) ) 
-				|| ( false !== strpos( $error, 'E_ERROR' ) ) ) 
-			{
-				$error_type 	= __( 'PHP Fatal', 'debug-log-manager' );
-				$error_details 	= str_replace( "PHP Fatal error: ", "", $error );
-				$error_details 	= str_replace( "PHP Fatal: ", "", $error_details );
-				$error_details 	= str_replace( "FATAL ", "", $error_details );
-				$error_details 	= str_replace( "E_ERROR: ", "", $error_details );
-			} elseif ( ( false !== strpos( $error, 'PHP Warning' ) ) 
-				|| ( false !== strpos( $error, 'E_WARNING' ) ) )
-			{
-				$error_type 	= __( 'PHP Warning', 'debug-log-manager' );
-				$error_details 	= str_replace( "PHP Warning: ", "", $error );
-				$error_details 	= str_replace( "E_WARNING: ", "", $error_details );
-			} elseif ( ( false !== strpos( $error, 'PHP Notice' ) ) 
-				|| ( false !== strpos( $error, 'E_NOTICE' ) ) )
-			{
-				$error_type 	= __( 'PHP Notice', 'debug-log-manager' );
-				$error_details 	= str_replace( "PHP Notice: ", "", $error );
-				$error_details 	= str_replace( "E_NOTICE: ", "", $error_details );
-			} elseif ( false !== strpos( $error, 'PHP Deprecated' ) ) {
-				$error_type 	= __( 'PHP Deprecated', 'debug-log-manager' );
-				$error_details 	= str_replace( "PHP Deprecated: ", "", $error );
-			} elseif ( ( false !== strpos( $error, 'PHP Parse' ) ) 
-				|| ( false !== strpos( $error, 'E_PARSE' ) ) )
-			{
-				$error_type 	= __( 'PHP Parse', 'debug-log-manager' );
-				$error_details 	= str_replace( "PHP Parse error: ", "", $error );
-				$error_details 	= str_replace( "E_PARSE: ", "", $error_details );
-			} elseif ( false !== strpos( $error, 'EXCEPTION:' ) ) {
-				$error_type 	= __( 'PHP Exception', 'debug-log-manager' );
-				$error_details 	= str_replace( "EXCEPTION: ", "", $error );
-			} elseif ( false !== strpos( $error, 'WordPress database error' ) ) {
-				$error_type 	= __( 'Database', 'debug-log-manager' );
-				$error_details 	= str_replace( "WordPress database error ", "", $error );
-			} else {
-				$error_type 	= __( 'Other', 'debug-log-manager' );
-				$error_details 	= $error;
-				// The line is HTML-escaped at this point. Check the original text for JSON.
-				$raw_error_details = htmlspecialchars_decode( $error_details, ENT_QUOTES | ENT_HTML5 );
-				if ( $this->is_json( $raw_error_details ) ) {
-					// For JSON string in error message, originally added via error_log( json_encode( $variable ) )
-					// This will output said JSON string as well-formated array in the log entries table.
-					// Escape the dump. Decoded JSON is log text, not trusted HTML.
-					$error_details = '<pre>' . esc_html( print_r( json_decode( $raw_error_details, true ), true ) ) . '</pre>';
-				}
-			}
-
-			// Append error source, file path and line number info to error details. If core plugin/theme editor is not disabled, link file path to the editor view.
-
-			if ( ! empty( $error_source_key ) ) {
-				// Plugin and theme header values are output as HTML below. Escape them too.
-				$error_source             = esc_html( $error_source );
-				$error_source_plugin_name = esc_html( $error_source_plugin_name );
-				$error_source_theme_name  = esc_html( $error_source_theme_name );
-
-				if ( 'core' === $error_source_key ) {
-					$file_viewer_url = 'https://github.com/WordPress/wordpress-develop/blob/' . $wp_version . '/src/' . $error_file_path_for_url . '#L' . $error_file_line;
-					$error_details = '<span class="error-details">' . $error_details . '</span><hr />' . $error_source . '<br />' . __( 'File', 'debug-log-manager' ) . ': <a href="' . esc_url( $file_viewer_url ) . '" target="_blank" class="error-source-link">' . $error_file_path_final . '<span class="dashicons dashicons-visibility offset-down"></span></a><br />' . __( 'Line', 'debug-log-manager' ) . ': ' . $error_file_line;
-				} elseif ( 'theme' === $error_source_key ) {
-					if ( ! empty( $error_source_theme_uri ) ) {
-						$theme_source_name = '<a href="' . esc_url( $error_source_theme_uri ) . '" target="_blank" class="error-source-link">' . $error_source_theme_name . '<span class="dashicons dashicons-external offset-up"></span></a>';
-					} else {
-						$theme_source_name = $error_source_theme_name;
-					}
-					if ( ! defined( 'DISALLOW_FILE_EDIT' ) || ( false === constant( 'DISALLOW_FILE_EDIT' ) ) ) {
-						if ( ! empty( $error_source_theme_dir ) ) {
-							$file_viewer_url = get_admin_url() . 'theme-editor.php?file=' . urlencode( str_replace( '/' . $error_source_theme_dir . '/', '', $error_file_path ) ) . '&theme=' . $error_source_theme_dir;
-							$file_line = __( 'File', 'debug-log-manager' ) . ': <a href="' . esc_url( $file_viewer_url ) . '" target="_blank" class="error-source-link">' . $error_file_path_final . '<span class="dashicons dashicons-visibility offset-down"></span></a>';
-						} else {
-							$file_line = __( 'File', 'debug-log-manager' ) . ': ' . $error_file_path_final;
-						}
-						$error_details = '<span class="error-details">' . $error_details . '</span><hr />' . $error_source . ': ' . $theme_source_name . '<br />' . $file_line . '<br />' . __( 'Line', 'debug-log-manager' ) . ': ' . $error_file_line;
-					}
-					if ( defined( 'DISALLOW_FILE_EDIT' ) && ( true === constant( 'DISALLOW_FILE_EDIT' ) ) ) {
-						$error_details = '<span class="error-details">' . $error_details . '</span><hr />' . $error_source . ': ' . $theme_source_name . '<br />' . __( 'File', 'debug-log-manager' ) . ': ' . $error_file_path_final . '<br />' . __( 'Line', 'debug-log-manager' ) . ': ' . $error_file_line;
-					}
-				} elseif ( 'plugin' === $error_source_key ) {
-					if ( ! empty( $error_source_plugin_uri ) ) {
-						$plugin_source_name = '<a href="' . esc_url( $error_source_plugin_uri ) . '" target="_blank" class="error-source-link">' . $error_source_plugin_name . '<span class="dashicons dashicons-external offset-up"></span></a>';
-					} else {
-						$plugin_source_name = $error_source_plugin_name;
-					}
-					if ( ! defined( 'DISALLOW_FILE_EDIT' ) || ( false === constant( 'DISALLOW_FILE_EDIT' ) ) ) {
-						if ( ! empty( $error_source_plugin_path_file ) ) {
-							$file_viewer_url = get_admin_url() . 'plugin-editor.php?file=' . urlencode( substr( $error_file_path, 1 ) ) . '&plugin=' . urlencode( $error_source_plugin_path_file );
-							$file_line = __( 'File', 'debug-log-manager' ) . ': <a href="' . esc_url( $file_viewer_url ) . '" target="_blank" class="error-source-link">' . $error_file_path_final . '<span class="dashicons dashicons-visibility offset-down"></span></a>';
-						} else {
-							$file_line = __( 'File', 'debug-log-manager' ) . ': ' . $error_file_path_final;
-						}
-						$error_details = '<span class="error-details">' . $error_details . '</span><hr />' . $error_source . ': ' . $plugin_source_name . '<br />' . $file_line . '<br />' . __( 'Line', 'debug-log-manager' ) . ': ' . $error_file_line;
-					}
-					if ( defined( 'DISALLOW_FILE_EDIT' ) && ( true === constant( 'DISALLOW_FILE_EDIT' ) ) ) {
-						$error_details = '<span class="error-details">' . $error_details . '</span><hr />' . $error_source . ': ' . $plugin_source_name . '<br />' . __( 'File', 'debug-log-manager' ) . ': ' . $error_file_path_final . '<br />' . __( 'Line', 'debug-log-manager' ) . ': ' . $error_file_line;
-					}
-				}
-			}
-
-			// https://www.php.net/manual/en/function.array-search.php#120784
-			if ( array_search( trim( $error_details ), array_column( $errors_master_list, 'details' ) ) === false ) {
-
-				$errors_master_list[] = array(
-					'type'			=> $error_type,
-					'details'		=> trim( $error_details ),
-					'occurrences'	=> array( $timestamp ),
+				$errors_master_list[ $key ] = array(
+					'type'        => $entry['type'],
+					'details'     => $entry['details'],
+					'occurrences' => array( $entry['timestamp'] ),
 				);
-
-			} else {
-
-				$error_position = array_search( trim( $error_details ), array_column( $errors_master_list, 'details' ) ); // integer
-
-				array_push( $errors_master_list[$error_position]['occurrences'], $timestamp );
-
 			}
-
 		}
 
-		return json_encode( $errors_master_list );
+		$this->parse_context = array();
+
+		return array_values( $errors_master_list );
+
+	}
+
+	/**
+	 * Get the processed debug log data
+	 *
+	 * @return string $errors_master_list The processed error log entries, as JSON
+	 * @since 1.2.0
+	 */
+	public function get_processed_entries() {
+
+		$json = wp_json_encode( $this->get_processed_entries_array() );
+
+		return ( false === $json ) ? '[]' : $json;
+
+	}
+
+	/**
+	 * Get the "n occurrences logged" text.
+	 *
+	 * @since 2.6.0
+	 * @param int $count Occurrence count.
+	 * @return string Plain text.
+	 */
+	private function get_occurrence_text( $count ) {
+
+		/* translators: %s: number of occurrences */
+		return sprintf( _n( '%s occurrence logged', '%s occurrences logged', $count, 'debug-log-manager' ), number_format_i18n( $count ) );
+
+	}
+
+	/**
+	 * Format entries as data table rows for AJAX responses.
+	 *
+	 * @since 2.6.0
+	 * @param array $errors_master_list Processed entries.
+	 * @return array
+	 */
+	private function format_entries_for_ajax( $errors_master_list ) {
+
+		$entries = array();
+		$n       = 1;
+
+		foreach ( $errors_master_list as $error ) {
+			$occurrence_count    = count( $error['occurrences'] );
+			$localized_timestamp = $this->localize_timestamp( $error['occurrences'][0], 'M j, Y - H:i:s' ); // last occurrence
+
+			$entries[] = array(
+				$n,
+				esc_html( $error['type'] ),
+				wp_kses_post( $error['details'] ),
+				esc_html( $localized_timestamp ) . '<br /><span class="dlm-faint">(' . esc_html( $this->get_occurrence_text( $occurrence_count ) ) . ')</span>',
+			);
+
+			$n++;
+		}
+
+		return $entries;
 
 	}
 
@@ -1710,51 +1655,14 @@ class Debug_Log {
 	 */
 	public function get_latest_entries() {
 
-		if ( isset( $_REQUEST ) && current_user_can( 'manage_options' ) ) {
+		$this->verify_admin_ajax_request( 'dlm_get_latest_entries' );
 
-			if ( wp_verify_nonce( sanitize_text_field( $_REQUEST['nonce'] ), 'dlm-app' . get_current_user_id() ) ) {
-				
-				$errors_master_list = json_decode( $this->get_processed_entries(), true );
-
-				$n = 1;
-				$entries = array();
-
-				foreach ( $errors_master_list as $error ) {
-
-					if ( function_exists( 'wp_date' ) ) {
-						$localized_timestamp 	= wp_date( 'M j, Y - H:i:s', strtotime( $error['occurrences'][0] ) ); // last occurrence
-					} else {
-						$localized_timestamp 	= date_i18n( 'M j, Y - H:i:s', strtotime( $error['occurrences'][0] ) );
-					}
-
-					$occurrence_count 		= count( $error['occurrences'] );
-
-					$entry = array( 
-							$n, 
-							$error['type'], 
-							wp_kses_post( $error['details'] ), 
-							$localized_timestamp . '<br /><span class="dlm-faint">(' . sprintf( _n( '%s occurrence logged', '%s occurrences logged', $occurrence_count, 'debug-log-manager' ), number_format_i18n( $occurrence_count ) ) . ')<span>',
-					);
-
-					$entries[] = $entry;
-
-					$n++;
-
-				}
-
-				$data = array(
-					'entries'	=> $entries,
-				);
-
-			}
-
-		} else {
-			
-			$data = array();
-			
-		}
-
-		echo json_encode( $data );
+		wp_send_json_success(
+			array(
+				'entries' => $this->format_entries_for_ajax( $this->get_processed_entries_array() ),
+				'size'    => $this->get_log_file_size(),
+			)
+		);
 
 	}
 
@@ -1777,7 +1685,7 @@ class Debug_Log {
 				<option value="<?php esc_attr_e( 'PHP Exception', 'debug-log-manager' ); ?>"><?php esc_html_e( 'PHP Exception', 'debug-log-manager' ); ?></option>
 				<option value="<?php esc_attr_e( 'Database', 'debug-log-manager' ); ?>"><?php esc_html_e( 'Database', 'debug-log-manager' ); ?></option>
 				<option value="<?php esc_attr_e( 'JavaScript', 'debug-log-manager' ); ?>"><?php esc_html_e( 'JavaScript', 'debug-log-manager' ); ?></option>
-				<option value="<?php esc_attr_e( 'Other', 'debug-log-manager' ); ?>"><?php esc_html_e( 'Other', 'debug-log-manager' ); ?></option>				
+				<option value="<?php esc_attr_e( 'Other', 'debug-log-manager' ); ?>"><?php esc_html_e( 'Other', 'debug-log-manager' ); ?></option>
 			</select>
 		</div>
 		<table id="debug-log" class="wp-list-table widefat striped">
@@ -1792,26 +1700,21 @@ class Debug_Log {
 			<tbody>
 		<?php
 
-		$errors_master_list = json_decode( $this->get_processed_entries(), true );
+		$errors_master_list = $this->get_processed_entries_array();
 
 		$n = 1;
 
 		foreach ( $errors_master_list as $error ) {
 
-			if ( function_exists( 'wp_date' ) ) {
-				$localized_timestamp 	= wp_date( 'M j, Y - H:i:s', strtotime( $error['occurrences'][0] ) ); // last occurrence
-			} else {
-				$localized_timestamp 	= date_i18n( 'M j, Y - H:i:s', strtotime( $error['occurrences'][0] ) );
-			}
-
-			$occurrence_count 		= count( $error['occurrences'] );
+			$localized_timestamp = $this->localize_timestamp( $error['occurrences'][0], 'M j, Y - H:i:s' ); // last occurrence
+			$occurrence_count    = count( $error['occurrences'] );
 			?>
 
 			<tr>
 				<td class="dlm-entry-no"><?php echo esc_html( $n ); ?></td>
 				<td class="dlm-entry-type"><?php echo esc_html( $error['type'] ); ?></td>
 				<td class="dlm-entry-details"><?php echo wp_kses( $error['details'], 'post' ); ?></td>
-				<td class="dlm-entry-datetime"><?php echo esc_html( $localized_timestamp ); ?><br /><span class="dlm-faint">(<?php printf( esc_html( _n( '%s occurrence logged', '%s occurrences logged', $occurrence_count, 'debug-log-manager' ) ), esc_html( number_format_i18n( $occurrence_count ) ) ); ?>)<span></td>
+				<td class="dlm-entry-datetime"><?php echo esc_html( $localized_timestamp ); ?><br /><span class="dlm-faint">(<?php echo esc_html( $this->get_occurrence_text( $occurrence_count ) ); ?>)</span></td>
 			</tr>
 
 			<?php
@@ -1833,7 +1736,7 @@ class Debug_Log {
 	 */
 	public function get_dashboard_widget_entries() {
 
-		$errors_master_list = json_decode( $this->get_processed_entries(), true );
+		$errors_master_list = $this->get_processed_entries_array();
 
 		$n = 1;
 		$entries_to_show = 5;
@@ -1916,33 +1819,27 @@ class Debug_Log {
 
 		foreach ( $errors_master_list as $error ) {
 
-			if ( $n <= $entries_to_show ) {
+			if ( $n > $entries_to_show ) {
+				break;
+			}
 
-				if ( function_exists( 'wp_date' ) ) {
-					$localized_timestamp 	= wp_date( 'M j, Y, H:i:s', strtotime( $error['occurrences'][0] ) ); // last occurrence
-				} else {
-					$localized_timestamp 	= date_i18n( 'M j, Y - H:i:s', strtotime( $error['occurrences'][0] ) );
-				}
+			$localized_timestamp = $this->localize_timestamp( $error['occurrences'][0], 'M j, Y, H:i:s' ); // last occurrence
 
-				$occurrence_count 		= count( $error['occurrences'] );
-
-				?>
-					<div class="dlm-dashboard-widget-entry">
-						<div class="dlm-dashboard-widget-entry-meta">
-							<div class="dlm-dashboard-widget-entry-type">
-								<?php echo esc_html( $error['type'] ); ?>
-							</div>
-							<div class="dlm-dashboard-widget-entry-datetime">
-								| <?php echo esc_html( $localized_timestamp ); ?>
-							</div>
+			?>
+				<div class="dlm-dashboard-widget-entry">
+					<div class="dlm-dashboard-widget-entry-meta">
+						<div class="dlm-dashboard-widget-entry-type">
+							<?php echo esc_html( $error['type'] ); ?>
 						</div>
-						<div class="dlm-dashboard-widget-entry-message">
-							<?php echo wp_kses( $error['details'], 'post' ); ?>
+						<div class="dlm-dashboard-widget-entry-datetime">
+							| <?php echo esc_html( $localized_timestamp ); ?>
 						</div>
 					</div>
-				<?php
-
-			}
+					<div class="dlm-dashboard-widget-entry-message">
+						<?php echo wp_kses( $error['details'], 'post' ); ?>
+					</div>
+				</div>
+			<?php
 
 			$n++;
 
@@ -1954,7 +1851,7 @@ class Debug_Log {
 			<div class="dlm-dashboard-widget-logging-status">
 				<?php echo wp_kses_post( $this->get_status() ); ?>
 			</div>
-			<a href="<?php echo esc_html( get_dashboard_url() ); ?>tools.php?page=debug-log-manager" class="button"><?php esc_html_e( 'Go to Debug Log Manager', 'debug-log-manager' ); ?></a>
+			<a href="<?php echo esc_url( \Debug_Log_Manager::get_page_url() ); ?>" class="button"><?php esc_html_e( 'Go to Debug Log Manager', 'debug-log-manager' ); ?></a>
 		</div>
 		<?php
 
@@ -1966,20 +1863,16 @@ class Debug_Log {
 	 * @since 1.0.0
 	 */
 	public function clear_log() {
-		
-		if ( isset( $_REQUEST ) && current_user_can( 'manage_options' ) ) {
-			
-			if ( wp_verify_nonce( sanitize_text_field( $_REQUEST['nonce'] ), 'dlm-app' . get_current_user_id() ) ) {
 
-		        $debug_log_file_path = get_option( 'debug_log_manager_file_path' );
+		$this->verify_admin_ajax_request( 'dlm_clear_log' );
 
-				file_put_contents( $debug_log_file_path, '' );
+		$debug_log_file_path = self::get_log_file_path();
 
-				echo true;
-				
-			}
-
+		if ( false === $debug_log_file_path || ! is_file( $debug_log_file_path ) || false === file_put_contents( $debug_log_file_path, '', LOCK_EX ) ) {
+			wp_send_json_error( array( 'message' => esc_html__( 'The log file could not be cleared.', 'debug-log-manager' ) ), 500 );
 		}
+
+		wp_send_json_success( array( 'size' => $this->get_log_file_size() ) );
 
 	}
 
@@ -1990,60 +1883,25 @@ class Debug_Log {
 	 */
 	public function disable_wp_file_editor() {
 
-		if ( isset( $_REQUEST ) && current_user_can( 'manage_options' ) ) {			
-			if ( wp_verify_nonce( sanitize_text_field( $_REQUEST['nonce'] ), 'dlm-app' . get_current_user_id() ) ) {
+		$this->verify_admin_ajax_request( 'dlm_disable_wp_file_editor' );
 
-				$options = array(
-					'add'       => true, // Add the config if missing.
-					'raw'       => true, // Display value in raw format without quotes.
-					'normalize' => false, // Normalize config output using WP Coding Standards.
-				);
-
-				$this->wp_config->update( 'constant', 'DISALLOW_FILE_EDIT', 'true', $options );
-
-				// Prepare entries from the debug log for the data table
-
-				$errors_master_list = json_decode( $this->get_processed_entries(), true );
-
-				$n = 1;
-				$entries = array();
-
-				foreach ( $errors_master_list as $error ) {
-
-					if ( function_exists( 'wp_date' ) ) {
-						$localized_timestamp 	= wp_date( 'M j, Y - H:i:s', strtotime( $error['occurrences'][0] ) ); // last occurrence
-					} else {
-						$localized_timestamp 	= date_i18n( 'M j, Y - H:i:s', strtotime( $error['occurrences'][0] ) );
-					}
-
-					$occurrence_count 		= count( $error['occurrences'] );
-
-					$entry = array( 
-							$n, 
-							$error['type'], 
-							wp_kses_post( $error['details'] ), 
-							$localized_timestamp . '<br /><span class="dlm-faint">(' . sprintf( _n( '%s occurrence logged', '%s occurrences logged', $occurrence_count, 'debug-log-manager' ), number_format_i18n( $occurrence_count ) ) . ')<span>',
-					);
-
-					$entries[] = $entry;
-
-					$n++;
-
-				}
-
-				// Assemble data to return
-
-				$data = array(
-					'status'	=> 'disabled', // Plugin/theme editor
-					'entries'	=> $entries, // To parse data table with unlinked plugin/theme file paths
-				);
-
-				echo json_encode( $data );
-								
-			}
+		try {
+			$this->wp_config->update( 'constant', 'DISALLOW_FILE_EDIT', 'true', array( 'add' => true, 'raw' => true, 'normalize' => false ) );
+		} catch ( \Exception $e ) {
+			wp_send_json_error( array( 'message' => esc_html__( 'wp-config.php could not be updated. Please check that wp-config.php is writable.', 'debug-log-manager' ) ), 500 );
 		}
 
+		wp_send_json_success(
+			array(
+				'status' => 'disabled', // Plugin/theme editor
+			)
+		);
+
 	}
+
+	/* ----------------------------------------------------------------------
+	 * JavaScript error logging (public endpoint)
+	 * ------------------------------------------------------------------- */
 
 	/**
 	 * Whether JS error logging is enabled.
@@ -2053,15 +1911,9 @@ class Debug_Log {
 	 */
 	private function is_js_error_logging_enabled() {
 
-		$default_value = array(
-			'status' => 'disabled',
-			'on'     => date( 'Y-m-d H:i:s' ),
-		);
+		$js_error_logging_status = self::get_dlm_option( 'debug_log_manager_js_error_logging', 'enabled' );
 
-		$log_info                  = get_option( 'debug_log_manager', $default_value );
-		$js_error_logging_status   = get_option( 'debug_log_manager_js_error_logging', 'enabled' );
-
-		return ( 'enabled' === $log_info['status'] && 'enabled' === $js_error_logging_status );
+		return ( self::is_logging_enabled() && 'enabled' === $js_error_logging_status );
 
 	}
 
@@ -2149,15 +2001,19 @@ class Debug_Log {
 	 * Sanitize a field before writing to debug.log.
 	 *
 	 * @since 2.5.1
-	 * @param mixed $value      Raw value.
+	 * @param mixed $value      Raw value. Non-scalar values become an empty string.
 	 * @param int   $max_length Maximum allowed length.
 	 * @return string
 	 */
 	private function sanitize_log_field( $value, $max_length = 500 ) {
 
-		if ( ! is_string( $value ) ) {
-			$value = (string) $value;
+		if ( is_bool( $value ) ) {
+			$value = $value ? 'true' : 'false';
+		} elseif ( ! is_scalar( $value ) ) {
+			return '';
 		}
+
+		$value = (string) $value;
 
 		// Decode escapes before the tag check. sanitize_text_field() strips tags
 		// only when a literal "<" is already present.
@@ -2168,27 +2024,49 @@ class Debug_Log {
 
 		// strip_tags() skips "<" followed by whitespace, but wp_kses() reads
 		// "< a ...>" as a tag. Remove anything kses would parse as a tag, using
-		// the same pattern as wp_kses_split2().
-		$stripped = preg_replace( '%<\s*/?\s*[a-zA-Z0-9-]+[^>]*>?%', '', $filtered );
-		if ( is_string( $stripped ) ) {
+		// the same pattern as wp_kses_split2(). Repeat until stable, so removing
+		// one tag cannot join the pieces around it into a new one.
+		for ( $pass = 0; $pass < 5; $pass++ ) {
+			$stripped = preg_replace( '%<\s*/?\s*[a-zA-Z0-9-]+[^>]*>?%', '', $filtered );
+
+			if ( ! is_string( $stripped ) || $stripped === $filtered ) {
+				break;
+			}
+
 			$filtered = $stripped;
 		}
 
 		// Strip ASCII control characters and DEL.
-		$filtered = preg_replace( '/[\x00-\x1F\x7F]/u', '', $filtered );
+		$stripped = preg_replace( '/[\x00-\x1F\x7F]/u', '', $filtered );
+		$filtered = is_string( $stripped ) ? $stripped : '';
 
 		// Strip Unicode line and paragraph separators.
-		$filtered = preg_replace( '/[\x{2028}\x{2029}]/u', '', $filtered );
+		$stripped = preg_replace( '/[\x{2028}\x{2029}]/u', '', $filtered );
+		$filtered = is_string( $stripped ) ? $stripped : '';
 
 		// Collapse whitespace.
-		$filtered = preg_replace( '/\s+/u', ' ', $filtered );
-		$filtered = trim( $filtered );
+		$stripped = preg_replace( '/\s+/u', ' ', $filtered );
+		$filtered = is_string( $stripped ) ? trim( $stripped ) : '';
 
 		if ( function_exists( 'mb_substr' ) ) {
 			return mb_substr( $filtered, 0, $max_length );
 		}
 
 		return substr( $filtered, 0, $max_length );
+
+	}
+
+	/**
+	 * Remove the query string and fragment from a URL or path. They can hold
+	 * tokens that must not end up in the log.
+	 *
+	 * @since 2.6.0
+	 * @param string $url URL or path.
+	 * @return string
+	 */
+	private function strip_url_query( $url ) {
+
+		return substr( $url, 0, strcspn( $url, '?#' ) );
 
 	}
 
@@ -2235,33 +2113,118 @@ class Debug_Log {
 	}
 
 	/**
+	 * Get the rate-limit key for the current client.
+	 *
+	 * Uses REMOTE_ADDR only. Headers such as X-Forwarded-For are set by the
+	 * client and are not trusted. IPv6 clients are grouped by /64, because a
+	 * single client usually controls a whole /64.
+	 *
+	 * @since 2.6.0
+	 * @return string
+	 */
+	private function get_js_error_client_key() {
+
+		$ip = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '';
+
+		/**
+		 * Filter the client IP used to rate-limit JS error logging.
+		 *
+		 * Sites behind a trusted reverse proxy or CDN can return the real
+		 * visitor IP here. Only trust headers your proxy sets.
+		 *
+		 * @since 2.6.0
+		 * @param string $ip Client IP from REMOTE_ADDR.
+		 */
+		$ip = (string) apply_filters( 'dlm_js_error_log_client_ip', $ip );
+
+		$bucket = $ip;
+
+		if ( false !== filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ) {
+			$packed = inet_pton( $ip );
+
+			if ( is_string( $packed ) && 16 === strlen( $packed ) ) {
+				if ( str_repeat( "\0", 10 ) . "\xff\xff" === substr( $packed, 0, 12 ) ) {
+					// IPv4-mapped address: use the IPv4 part.
+					$bucket = inet_ntop( substr( $packed, 12 ) );
+				} else {
+					$bucket = bin2hex( substr( $packed, 0, 8 ) ) . '::/64';
+				}
+			}
+		}
+
+		return substr( md5( (string) $bucket ), 0, 12 );
+
+	}
+
+	/**
 	 * Check rate limit for JS error logging.
+	 *
+	 * All state lives in one non-autoloaded option, so request floods (with
+	 * rotating IPs or user agents) cannot add rows to wp_options. The site-wide
+	 * limit is checked first, then the per-client limit. Windows are fixed, not
+	 * sliding. Lost increments under concurrency are acceptable.
 	 *
 	 * @since 2.5.1
 	 * @return bool True if within limit, false if exceeded.
 	 */
 	private function check_js_error_rate_limit() {
 
-		$ip = '';
-		if ( ! empty( $_SERVER['REMOTE_ADDR'] ) ) {
-			$ip = sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) );
+		$now   = time();
+		$state = get_option( self::JS_LOG_RATE_OPTION );
+
+		if ( ! is_array( $state )
+			|| ! isset( $state['window'], $state['total'], $state['clients'] )
+			|| ! is_array( $state['clients'] )
+			|| ( $now - (int) $state['window'] ) >= self::JS_LOG_RATE_WINDOW
+			|| (int) $state['window'] > $now
+		) {
+			$state = array(
+				'window'  => $now,
+				'total'   => 0,
+				'clients' => array(),
+			);
 		}
 
-		$ua = '';
-		if ( ! empty( $_SERVER['HTTP_USER_AGENT'] ) ) {
-			$ua = sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) );
-		}
-
-		$key   = 'dlm_js_log_' . md5( $ip . $ua );
-		$count = (int) get_transient( $key );
-
-		if ( $count >= self::JS_LOG_RATE_LIMIT ) {
+		if ( (int) $state['total'] >= self::JS_LOG_GLOBAL_RATE_LIMIT ) {
 			return false;
 		}
 
-		set_transient( $key, $count + 1, self::JS_LOG_RATE_WINDOW );
+		$key = $this->get_js_error_client_key();
+
+		if ( isset( $state['clients'][ $key ] ) ) {
+			if ( (int) $state['clients'][ $key ] >= self::JS_LOG_RATE_LIMIT ) {
+				return false;
+			}
+			$state['clients'][ $key ] = (int) $state['clients'][ $key ] + 1;
+		} else {
+			if ( count( $state['clients'] ) >= self::JS_LOG_RATE_MAX_CLIENTS ) {
+				return false;
+			}
+			$state['clients'][ $key ] = 1;
+		}
+
+		$state['total'] = (int) $state['total'] + 1;
+
+		update_option( self::JS_LOG_RATE_OPTION, $state, false );
 
 		return true;
+
+	}
+
+	/**
+	 * End a JS error logging request with an HTTP status.
+	 *
+	 * @since 2.6.0
+	 * @param int $status HTTP status code.
+	 */
+	private function end_js_error_request( $status = 200 ) {
+
+		// Before WP 5.1 the AJAX die handler ignores the response code, so set it here too.
+		if ( ! headers_sent() ) {
+			status_header( (int) $status );
+		}
+
+		wp_die( '', '', array( 'response' => (int) $status ) );
 
 	}
 
@@ -2273,47 +2236,85 @@ class Debug_Log {
 	public function log_js_errors() {
 
 		if ( ! $this->is_js_error_logging_enabled() ) {
-			wp_die();
+			$this->end_js_error_request( 403 );
+		}
+
+		$method = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ) : '';
+
+		if ( 'POST' !== $method ) {
+			$this->end_js_error_request( 405 );
+		}
+
+		// Check the declared size first, then the bytes actually read.
+		if ( isset( $_SERVER['CONTENT_LENGTH'] ) && (int) $_SERVER['CONTENT_LENGTH'] > self::JS_LOG_MAX_BODY_BYTES ) {
+			$this->end_js_error_request( 413 );
 		}
 
 		// Since we are using XHR for the js error logging, JSON data comes in via php://input.
-		$request = json_decode( file_get_contents( 'php://input' ), true );
+		$raw_body = file_get_contents( 'php://input', false, null, 0, self::JS_LOG_MAX_BODY_BYTES + 1 );
+
+		if ( ! is_string( $raw_body ) || '' === $raw_body ) {
+			$this->end_js_error_request( 400 );
+		}
+
+		if ( strlen( $raw_body ) > self::JS_LOG_MAX_BODY_BYTES ) {
+			$this->end_js_error_request( 413 );
+		}
+
+		// Rate-limit before doing any more work on the request.
+		if ( ! $this->check_js_error_rate_limit() ) {
+			$this->end_js_error_request( 429 );
+		}
+
+		$request = json_decode( $raw_body, true, 4 );
+		unset( $raw_body );
 
 		if ( ! is_array( $request ) ) {
-			wp_die();
+			$this->end_js_error_request( 400 );
 		}
 
-		// Verify error content and nonce and then log the JS error.
+		// Verify the nonce.
 		// Source: https://plugins.svn.wordpress.org/lh-javascript-error-log/trunk/lh-javascript-error-log.php
-		if ( ! isset( $request['message'], $request['script'], $request['lineNo'], $request['columnNo'] ) || empty( $request['nonce'] ) || ! wp_verify_nonce( $request['nonce'], DLM__SLUG ) ) {
-			wp_die();
+		if ( ! isset( $request['nonce'] ) || ! is_string( $request['nonce'] ) || ! wp_verify_nonce( $request['nonce'], DLM__SLUG ) ) {
+			$this->end_js_error_request( 403 );
 		}
 
-		$request_type = isset( $request['type'] ) ? sanitize_text_field( $request['type'] ) : '';
+		$request_type = ( isset( $request['type'] ) && is_string( $request['type'] ) ) ? sanitize_text_field( $request['type'] ) : '';
 
 		if ( 'wp-admin' === $request_type ) {
-			if ( ! is_user_logged_in() || ! current_user_can( 'manage_options' ) ) {
-				wp_die();
+			if ( ! \Debug_Log_Manager::current_user_can_manage() ) {
+				$this->end_js_error_request( 403 );
 			}
-		} elseif ( ! is_user_logged_in() ) {
-			if ( ! $this->validate_request_origin() ) {
-				wp_die();
+		} elseif ( ! $this->validate_request_origin() ) {
+			// All other requests, logged in or not, must come from this site.
+			$this->end_js_error_request( 403 );
+		}
+
+		// Every field must be present and scalar. Arrays and objects would
+		// otherwise trigger PHP warnings straight into the log.
+		foreach ( array( 'message', 'script', 'lineNo', 'columnNo' ) as $field ) {
+			if ( ! isset( $request[ $field ] ) || ! is_scalar( $request[ $field ] ) ) {
+				$this->end_js_error_request( 400 );
 			}
 		}
 
-		if ( ! $this->check_js_error_rate_limit() ) {
-			wp_die( '', '', 429 );
+		if ( isset( $request['pageUrl'] ) && ! is_scalar( $request['pageUrl'] ) ) {
+			$this->end_js_error_request( 400 );
 		}
 
 		$message       = $this->sanitize_log_field( $request['message'] );
-		$script        = $this->sanitize_log_field( $request['script'] );
-		$line_number   = $this->sanitize_log_field( $request['lineNo'], 20 );
-		$column_number = $this->sanitize_log_field( $request['columnNo'], 20 );
-		$page_url      = isset( $request['pageUrl'] ) ? $this->sanitize_log_field( $request['pageUrl'] ) : '';
+		$script        = $this->strip_url_query( $this->sanitize_log_field( $request['script'] ) );
+		$line_number   = is_numeric( $request['lineNo'] ) ? (string) absint( $request['lineNo'] ) : '0';
+		$column_number = is_numeric( $request['columnNo'] ) ? (string) absint( $request['columnNo'] ) : '0';
+		$page_url      = isset( $request['pageUrl'] ) ? $this->strip_url_query( $this->sanitize_log_field( $request['pageUrl'] ) ) : '';
+
+		if ( '' !== $page_url && '/' !== $page_url[0] ) {
+			$page_url = '';
+		}
 
 		error_log( self::JS_LOG_PREFIX . $message . ' in ' . $script . ' on line ' . $line_number . ' column ' . $column_number . ' at ' . get_site_url() . $page_url );
 
-		wp_die();
+		$this->end_js_error_request( 200 );
 
 	}
 
@@ -2327,6 +2328,25 @@ class Debug_Log {
 
 		json_decode( $string );
 		return json_last_error() === JSON_ERROR_NONE;
+
+	}
+
+	/**
+	 * Check if a string is a JSON object or array.
+	 *
+	 * @since 2.6.0
+	 * @param string $string String to check.
+	 * @return bool
+	 */
+	private function is_json_structure( $string ) {
+
+		$string = trim( $string );
+
+		if ( '' === $string || ! in_array( $string[0], array( '{', '[' ), true ) ) {
+			return false;
+		}
+
+		return $this->is_json( $string );
 
 	}
 

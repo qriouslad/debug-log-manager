@@ -2,6 +2,11 @@
 
 namespace DLM\Classes;
 
+// If this file is called directly, abort.
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
 /**
  * Trims the debug log file and returns bounded tail chunks based on PHP memory limit.
  *
@@ -133,10 +138,10 @@ class Log_Trimmer {
 	public function maybe_trim_log( $path = null ) {
 
 		if ( null === $path ) {
-			$path = get_option( 'debug_log_manager_file_path' );
+			$path = Debug_Log::get_log_file_path();
 		}
 
-		if ( empty( $path ) || ! is_file( $path ) ) {
+		if ( ! Debug_Log::is_valid_log_file_path( $path ) || ! is_file( $path ) ) {
 			return false;
 		}
 
@@ -161,6 +166,10 @@ class Log_Trimmer {
 	 */
 	public function trim_log_file( $path, $max_bytes ) {
 
+		if ( ! Debug_Log::is_valid_log_file_path( $path ) || ! is_file( $path ) ) {
+			return false;
+		}
+
 		$file_size = (int) filesize( $path );
 
 		if ( $file_size <= $max_bytes ) {
@@ -175,17 +184,25 @@ class Log_Trimmer {
 
 		$notice = $this->get_trim_notice_line();
 		$content = $notice . $chunk;
+		unset( $chunk );
 
-		$dir       = dirname( $path );
-		$temp_path = $dir . '/' . wp_unique_filename( $dir, 'dlm-trim-temp.log' );
+		// The temp file holds the whole log. Give it an unguessable, hidden name
+		// so it cannot be fetched over HTTP while the trim is running.
+		$temp_path = dirname( $path ) . '/.dlm-trim-' . Debug_Log::generate_random_token() . '.tmp';
 
-		if ( false === file_put_contents( $temp_path, $content ) ) {
+		if ( false === file_put_contents( $temp_path, $content, LOCK_EX ) ) {
+			wp_delete_file( $temp_path );
 			return false;
 		}
 
-		if ( ! rename( $temp_path, $path ) ) {
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- cleanup temp file on failure.
-			@unlink( $temp_path );
+		unset( $content );
+
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- permissions are best effort.
+		@chmod( $temp_path, 0640 );
+
+		// Re-check right before the rename: the target must still be a regular file, not a symlink.
+		if ( is_link( $path ) || ! rename( $temp_path, $path ) ) {
+			wp_delete_file( $temp_path );
 			return false;
 		}
 
@@ -251,15 +268,10 @@ class Log_Trimmer {
 	 */
 	private function find_entry_boundary_offset( $chunk ) {
 
-		if ( preg_match( '/\[\d{2}-[A-Za-z]{3}-\d{4}/', $chunk, $matches, PREG_OFFSET_CAPTURE ) ) {
-			$match_pos = $matches[0][1];
-
-			// Walk back to the opening bracket of this entry.
-			$bracket_pos = strrpos( substr( $chunk, 0, $match_pos + 1 ), '[' );
-
-			if ( false !== $bracket_pos ) {
-				return $bracket_pos;
-			}
+		// Only a timestamp at the start of a line begins an entry. A date string
+		// inside a message must not be treated as a boundary.
+		if ( preg_match( '/\n(?=\[\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}:\d{2} )/', $chunk, $matches, PREG_OFFSET_CAPTURE ) ) {
+			return $matches[0][1] + 1;
 		}
 
 		return 0;
@@ -274,11 +286,7 @@ class Log_Trimmer {
 	 */
 	private function get_trim_notice_line() {
 
-		if ( function_exists( 'wp_date' ) ) {
-			$timestamp = wp_date( 'd-M-Y H:i:s' ) . ' UTC';
-		} else {
-			$timestamp = gmdate( 'd-M-Y H:i:s' ) . ' UTC';
-		}
+		$timestamp = gmdate( 'd-M-Y H:i:s' ) . ' UTC';
 
 		$message = __( 'Debug Log Manager: Older log entries were removed to stay within the size limit.', 'debug-log-manager' );
 
