@@ -1384,7 +1384,25 @@ class Debug_Log {
 				} else {
 	        		$line 		= str_replace( 'UTC]', 'UTC]@@@', $line ); // add '@@@' as marker/separator after time stamp
 				}
-				
+
+        		$line 			= str_replace( "^\\", "[\\", $line ); // reverse the temporary replacement of '[\' with '^\'
+        		$line 			= str_replace( "^\"", "[\"", $line ); // reverse the temporary replacement of '["' with '^"'
+        		$line 			= str_replace( ":^", ":[", $line ); // reverse the temporary replacement of '[]' with '$#'
+        		$line 			= str_replace( "^internal function^", "[internal function]", $line );
+
+        		// Log content is plain text, not HTML. Escape it here, before any
+        		// markup of our own is added, so nothing in the log can become a tag.
+        		// wp_kses() would rebuild a tag written as "< a ...>" (whitespace
+        		// after "<"). One entity layer is decoded first, so text that was
+        		// entity-encoded when it was written (e.g. "&lt;" from
+        		// sanitize_text_field()) displays as "<". The result is then escaped
+        		// in full, so the decode cannot produce markup. ENT_HTML5 encodes "'"
+        		// as "&apos;", which has no "#" for the stack trace split below to
+        		// break apart. ENT_SUBSTITUTE keeps a line with invalid UTF-8
+        		// instead of returning an empty string.
+        		$line 			= html_entity_decode( $line, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+        		$line 			= htmlspecialchars( $line, ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML5, 'UTF-8' );
+
         		$line 			= str_replace( "Stack trace:", "<hr />Stack trace:", $line ); // add line break for stack trace section
 				if ( strpos( $line, 'PHP Fatal' ) !== false ) {
 	        		$line 		= str_replace( "#", "<hr />#", $line ); // add line break on PHP Fatal error's stack trace lines
@@ -1392,10 +1410,6 @@ class Debug_Log {
         		$line 			= str_replace( "Argument <hr />#", "Argument #", $line ); // remove hr on certain error message
         		$line 			= str_replace( "parameter <hr />#", "parameter #", $line ); // remove hr on certain error message
         		$line 			= str_replace( "the <hr />#", "the #", $line ); // remove hr on certain error message
-        		$line 			= str_replace( "^\\", "[\\", $line ); // reverse the temporary replacement of '[\' with '^\'
-        		$line 			= str_replace( "^\"", "[\"", $line ); // reverse the temporary replacement of '["' with '^"'
-        		$line 			= str_replace( ":^", ":[", $line ); // reverse the temporary replacement of '[]' with '$#'
-        		$line 			= str_replace( "^internal function^", "[internal function]", $line );
 	        	$prepended_line 	= '[' . $line; // Put back the missing '[' after explode operation
 	        	$prepended_lines[] 	= $prepended_line;
         	}
@@ -1408,7 +1422,8 @@ class Debug_Log {
         $errors_master_list = array();
 
 		foreach( $latest_lines as $line ) {
-			$line = wp_kses_post( $line );
+			// $line was escaped above. Do not run it through wp_kses here: kses
+			// treats "< a" as a tag and would turn log text back into markup.
 
 			if ( false !== strpos( $line, '@@@' ) ) {
 				$line = explode("@@@ ", trim( $line ) ); // split the line using the '@@@' marker/separator defined earlier. '@@@' will be deleted by explode().
@@ -1605,30 +1620,37 @@ class Debug_Log {
 			} else {
 				$error_type 	= __( 'Other', 'debug-log-manager' );
 				$error_details 	= $error;
-				if ( $this->is_json( $error_details ) ) {
+				// The line is HTML-escaped at this point. Check the original text for JSON.
+				$raw_error_details = htmlspecialchars_decode( $error_details, ENT_QUOTES | ENT_HTML5 );
+				if ( $this->is_json( $raw_error_details ) ) {
 					// For JSON string in error message, originally added via error_log( json_encode( $variable ) )
 					// This will output said JSON string as well-formated array in the log entries table.
 					// Escape the dump. Decoded JSON is log text, not trusted HTML.
-					$error_details = '<pre>' . esc_html( print_r( json_decode( $error_details, true ), true ) ) . '</pre>';
+					$error_details = '<pre>' . esc_html( print_r( json_decode( $raw_error_details, true ), true ) ) . '</pre>';
 				}
 			}
 
 			// Append error source, file path and line number info to error details. If core plugin/theme editor is not disabled, link file path to the editor view.
 
 			if ( ! empty( $error_source_key ) ) {
+				// Plugin and theme header values are output as HTML below. Escape them too.
+				$error_source             = esc_html( $error_source );
+				$error_source_plugin_name = esc_html( $error_source_plugin_name );
+				$error_source_theme_name  = esc_html( $error_source_theme_name );
+
 				if ( 'core' === $error_source_key ) {
 					$file_viewer_url = 'https://github.com/WordPress/wordpress-develop/blob/' . $wp_version . '/src/' . $error_file_path_for_url . '#L' . $error_file_line;
-					$error_details = '<span class="error-details">' . $error_details . '</span><hr />' . $error_source . '<br />' . __( 'File', 'debug-log-manager' ) . ': <a href="' . $file_viewer_url . '" target="_blank" class="error-source-link">' . $error_file_path_final . '<span class="dashicons dashicons-visibility offset-down"></span></a><br />' . __( 'Line', 'debug-log-manager' ) . ': ' . $error_file_line;
+					$error_details = '<span class="error-details">' . $error_details . '</span><hr />' . $error_source . '<br />' . __( 'File', 'debug-log-manager' ) . ': <a href="' . esc_url( $file_viewer_url ) . '" target="_blank" class="error-source-link">' . $error_file_path_final . '<span class="dashicons dashicons-visibility offset-down"></span></a><br />' . __( 'Line', 'debug-log-manager' ) . ': ' . $error_file_line;
 				} elseif ( 'theme' === $error_source_key ) {
 					if ( ! empty( $error_source_theme_uri ) ) {
-						$theme_source_name = '<a href="' . $error_source_theme_uri . '" target="_blank" class="error-source-link">' . $error_source_theme_name . '<span class="dashicons dashicons-external offset-up"></span></a>';
+						$theme_source_name = '<a href="' . esc_url( $error_source_theme_uri ) . '" target="_blank" class="error-source-link">' . $error_source_theme_name . '<span class="dashicons dashicons-external offset-up"></span></a>';
 					} else {
 						$theme_source_name = $error_source_theme_name;
 					}
 					if ( ! defined( 'DISALLOW_FILE_EDIT' ) || ( false === constant( 'DISALLOW_FILE_EDIT' ) ) ) {
 						if ( ! empty( $error_source_theme_dir ) ) {
 							$file_viewer_url = get_admin_url() . 'theme-editor.php?file=' . urlencode( str_replace( '/' . $error_source_theme_dir . '/', '', $error_file_path ) ) . '&theme=' . $error_source_theme_dir;
-							$file_line = __( 'File', 'debug-log-manager' ) . ': <a href="' . $file_viewer_url . '" target="_blank" class="error-source-link">' . $error_file_path_final . '<span class="dashicons dashicons-visibility offset-down"></span></a>';
+							$file_line = __( 'File', 'debug-log-manager' ) . ': <a href="' . esc_url( $file_viewer_url ) . '" target="_blank" class="error-source-link">' . $error_file_path_final . '<span class="dashicons dashicons-visibility offset-down"></span></a>';
 						} else {
 							$file_line = __( 'File', 'debug-log-manager' ) . ': ' . $error_file_path_final;
 						}
@@ -1639,14 +1661,14 @@ class Debug_Log {
 					}
 				} elseif ( 'plugin' === $error_source_key ) {
 					if ( ! empty( $error_source_plugin_uri ) ) {
-						$plugin_source_name = '<a href="' . $error_source_plugin_uri . '" target="_blank" class="error-source-link">' . $error_source_plugin_name . '<span class="dashicons dashicons-external offset-up"></span></a>';
+						$plugin_source_name = '<a href="' . esc_url( $error_source_plugin_uri ) . '" target="_blank" class="error-source-link">' . $error_source_plugin_name . '<span class="dashicons dashicons-external offset-up"></span></a>';
 					} else {
 						$plugin_source_name = $error_source_plugin_name;
 					}
 					if ( ! defined( 'DISALLOW_FILE_EDIT' ) || ( false === constant( 'DISALLOW_FILE_EDIT' ) ) ) {
 						if ( ! empty( $error_source_plugin_path_file ) ) {
 							$file_viewer_url = get_admin_url() . 'plugin-editor.php?file=' . urlencode( substr( $error_file_path, 1 ) ) . '&plugin=' . urlencode( $error_source_plugin_path_file );
-							$file_line = __( 'File', 'debug-log-manager' ) . ': <a href="' . $file_viewer_url . '" target="_blank" class="error-source-link">' . $error_file_path_final . '<span class="dashicons dashicons-visibility offset-down"></span></a>';
+							$file_line = __( 'File', 'debug-log-manager' ) . ': <a href="' . esc_url( $file_viewer_url ) . '" target="_blank" class="error-source-link">' . $error_file_path_final . '<span class="dashicons dashicons-visibility offset-down"></span></a>';
 						} else {
 							$file_line = __( 'File', 'debug-log-manager' ) . ': ' . $error_file_path_final;
 						}
@@ -2143,6 +2165,14 @@ class Debug_Log {
 
 		$filtered = sanitize_text_field( $value );
 		$filtered = wp_strip_all_tags( $filtered );
+
+		// strip_tags() skips "<" followed by whitespace, but wp_kses() reads
+		// "< a ...>" as a tag. Remove anything kses would parse as a tag, using
+		// the same pattern as wp_kses_split2().
+		$stripped = preg_replace( '%<\s*/?\s*[a-zA-Z0-9-]+[^>]*>?%', '', $filtered );
+		if ( is_string( $stripped ) ) {
+			$filtered = $stripped;
+		}
 
 		// Strip ASCII control characters and DEL.
 		$filtered = preg_replace( '/[\x00-\x1F\x7F]/u', '', $filtered );
